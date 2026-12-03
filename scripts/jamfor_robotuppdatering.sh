@@ -15,7 +15,11 @@ A="${1:-$HOME/SentinAnt/program/autorobot}"; R="${2:-$HOME/Robotstyrning/program
 [ -d "$A/robotuppdatering" ] || { echo "Hittar inte $A/robotuppdatering" >&2; exit 1; }
 [ -d "$R/robotd" ] || { echo "Hittar inte robot-control i $R" >&2; exit 1; }
 if [ "$KOPIERA" = 1 ]; then
-  rsync -a --delete "$A/robotuppdatering/" "$R/robotuppdatering/"
+  # Inte filernas tider (--no-times), och bara filer vars innehåll skiljer (--checksum): en
+  # kopierad fil får då tiden NU. Med originalets äldre tid tror cargo att ett bygge som gjorts
+  # i robot-control efter att originalet ändrades redan har den nya koden, och bygger inte om
+  # (hände 2026-12-03: robot-control byggdes och provades med den gamla koden).
+  rsync -a --no-times --checksum --delete --exclude target "$A/robotuppdatering/" "$R/robotuppdatering/"
   cp "$A/client/src/firmware.rs" "$R/client/src/firmware.rs"
   cp "$A/client/src/robotprogram.rs" "$R/client/src/robotprogram.rs"
   cp "$A/scripts/uppdatering_manifest.py" "$R/scripts/uppdatering_manifest.py"
