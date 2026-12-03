@@ -113,15 +113,16 @@ pub fn kontrollera_elf(fil: &Path, plattform: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Märket som bara finns i ett provbygge (`crate::PROVMARKE`), ihopsatt här så att texten
-/// inte står i ett vanligt program: installationsskripten letar efter den i programfilen.
+/// Märket som bara finns i ett provbygge (`crate::PROVMARKE`). Installationsskripten och
+/// publiceringsskripten letar efter texten i programfilen, så den får inte stå i ett vanligt
+/// program, inte ens i bitar efter varandra (textbitar som ligger intill varandra i
+/// programfilen blir tillsammans hela märket: så föll det första försöket i ett
+/// release-bygge). Här står den därför förvanskad, och görs läsbar först när programmet kör.
 fn provmarke() -> Vec<u8> {
-    let delar: [&[u8]; 4] = [b"ROBOTUPPDATERING", b"-PROVBYGGE", b"-MED", b"-PROVNYCKEL"];
-    let mut m = Vec::new();
-    for d in std::hint::black_box(delar) {
-        m.extend_from_slice(d);
-    }
-    m
+    const DOLT: [u8; 41] = [8, 21, 24, 21, 14, 15, 10, 10, 30, 27, 14, 31, 8, 19, 20, 29, 119, 10, 8, 21, 12, 24, 3, 29, 29, 31, 119, 23, 31, 30, 119, 10, 8, 21, 12, 20, 3, 25, 17, 31, 22];
+    // black_box: kompilatorn ska inte räkna ut märket i förväg och lägga det i programfilen.
+    let nyckel = std::hint::black_box(0x5au8);
+    DOLT.iter().map(|b| b ^ nyckel).collect()
 }
 
 /// Är filen ett provbygge (byggt med provnyckeln)? Filen startas inte: märket letas upp i den.
