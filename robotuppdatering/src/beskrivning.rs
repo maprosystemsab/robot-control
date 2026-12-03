@@ -220,11 +220,18 @@ pub fn fran_nagon<T>(kallor: &[String], mut prova: impl FnMut(&str) -> Result<T,
 /// kan ligga öppet på internet: bara den som redan har programmet kan öppna den.
 /// Formen är märket `SAK1`, ett engångsvärde på 12 byte och sedan den krypterade filen med
 /// kontrollkod. Den dekrypterade filen kontrolleras ändå mot listans SHA-256 som vanligt.
+///
+/// Engångsvärdet räknas ur nyckeln och innehållet (SHA-256), så att samma fil alltid ger samma
+/// krypterade kopia: en ny utläggning av oförändrade filer ändrar då ingenting. Två olika
+/// filer får olika engångsvärden; det enda som syns utifrån är om två kopior är samma fil.
 pub fn kryptera(nyckel: &[u8; 32], klartext: &[u8]) -> Result<Vec<u8>, Fel> {
     use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
-    use ring::rand::SecureRandom;
+    let mut summa = ring::digest::Context::new(&ring::digest::SHA256);
+    summa.update(b"SAK1 engangsvarde");
+    summa.update(nyckel);
+    summa.update(klartext);
     let mut engang = [0u8; 12];
-    ring::rand::SystemRandom::new().fill(&mut engang).map_err(|_| Fel::Fil("slumptal saknas".into()))?;
+    engang.copy_from_slice(&summa.finish().as_ref()[..12]);
     let k = LessSafeKey::new(UnboundKey::new(&CHACHA20_POLY1305, nyckel).map_err(|_| Fel::Fil("nyckeln".into()))?);
     let mut ut = Vec::with_capacity(klartext.len() + KRYPT_TILLAGG as usize);
     ut.extend_from_slice(KRYPT_MARKE);
@@ -421,7 +428,11 @@ mod tester {
         assert_eq!(k.len() as u64, fil.len() as u64 + KRYPT_TILLAGG);
         assert_ne!(&k[16..116], &fil[..100], "innehållet syns inte");
         assert_eq!(dekryptera(&nyckel, &k).unwrap(), fil);
-        assert_ne!(kryptera(&nyckel, &fil).unwrap(), k, "nytt engångsvärde varje gång");
+        assert_eq!(kryptera(&nyckel, &fil).unwrap(), k, "samma fil ger samma kopia (ingen ny utläggning i onödan)");
+        let mut annan_fil = fil.clone();
+        annan_fil[0] ^= 1;
+        assert_ne!(kryptera(&nyckel, &annan_fil).unwrap()[4..16], k[4..16], "olika filer får olika engångsvärden");
+        assert_ne!(kryptera(&annan, &fil).unwrap()[4..16], k[4..16], "och olika nycklar likaså");
         assert_eq!(dekryptera(&annan, &k), Err(Fel::Kontrollsumma), "fel nyckel");
         let mut andrad = k.clone();
         andrad[5000] ^= 1;
