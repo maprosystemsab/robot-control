@@ -20,6 +20,8 @@ pub mod firmware;
 
 #[cfg(feature = "robot")]
 pub mod robot;
+#[cfg(feature = "robot")]
+pub mod vidare;
 
 /// Sant i ett bygge som godkänner provnyckeln. Ett sådant får aldrig installeras.
 pub const PROVBYGGE: bool = cfg!(feature = "provnyckel");

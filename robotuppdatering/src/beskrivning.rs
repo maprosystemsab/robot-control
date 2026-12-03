@@ -43,6 +43,11 @@ use serde::Deserialize;
 /// Vår server i tunneln. Mappen innehåller `uppdatering.json` och filerna den nämner.
 pub const STANDARDKALLA: &str = "http://192.168.200.1:8088/sentinant/";
 pub const MANIFESTFIL: &str = "uppdatering.json";
+/// Vägen på en robots styrport där robotd skickar vidare listan och filerna från servern
+/// (se `vidare.rs`), med snedstreck sist. Programmet frågar där när servern inte nås.
+pub const VIDARE_VAG: &str = "/uppdatering/";
+/// Huvudet där programmet visar robotens nyckel när det hämtar via roboten.
+pub const VIDARE_HUVUD_NYCKEL: &str = "x-robotnyckel";
 /// Den form på beskrivningen som koden förstår.
 pub const FORMAT: u32 = 1;
 /// Publika nycklar (ed25519, 32 byte som hex) som en beskrivning får vara signerad med.

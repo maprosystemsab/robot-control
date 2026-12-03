@@ -213,8 +213,54 @@ fn kalla() -> String {
     format!("{}/", k.trim().trim_end_matches('/'))
 }
 
-fn hamta_beskrivning(kalla: &str) -> Result<Vec<u8>, Fel> {
-    let svar = http().get(&format!("{kalla}{MANIFESTFIL}")).call().map_err(natfel)?;
+/// En plats att hämta uppdateringar från: vår server i tunneln, eller en robot som skickar
+/// vidare därifrån (Jonte 2026-12-03: programmet ska gå att uppdatera oavsett vilken WireGuard
+/// datorn är i; roboten sitter alltid i vår). `nyckel` är robotens nyckel, där roboten har en
+/// (robotar med SentinAnt Lite har ingen).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Kalla {
+    pub adress: String,
+    pub nyckel: Option<String>,
+}
+
+/// Högst så här många robotar frågas (varje som inte svarar kostar några sekunder).
+const FLEST_ROBOTAR: usize = 6;
+
+/// Källorna i den ordning de provas: vår server först, sedan robotarna (`("värd:port", nyckel)`).
+pub fn kallor(robotar: &[(String, Option<String>)]) -> Vec<Kalla> {
+    let mut alla = vec![Kalla { adress: kalla(), nyckel: None }];
+    for (adress, nyckel) in robotar.iter().take(FLEST_ROBOTAR) {
+        alla.push(Kalla { adress: format!("http://{adress}{}", karna::VIDARE_VAG), nyckel: nyckel.clone() });
+    }
+    alla
+}
+
+/// En förfrågan mot källan, med robotens nyckel om det är en robot som har en.
+fn fraga(kalla: &Kalla, fil: &str) -> ureq::Request {
+    let f = http().get(&format!("{}{fil}", kalla.adress));
+    match &kalla.nyckel {
+        Some(n) => f.set(karna::VIDARE_HUVUD_NYCKEL, n),
+        None => f,
+    }
+}
+
+/// Provar källorna i tur och ordning och svarar med det första som lyckas, och vilken källa
+/// det var. Lyckas ingen gäller felet från den första (vår server).
+fn forsta_som_svarar<T>(kallor: &[Kalla], mut prova: impl FnMut(&Kalla) -> Result<T, Fel>) -> Result<(T, usize), Fel> {
+    let mut forsta_fel = None;
+    for (i, k) in kallor.iter().enumerate() {
+        match prova(k) {
+            Ok(svar) => return Ok((svar, i)),
+            Err(fel) => {
+                forsta_fel.get_or_insert(fel);
+            }
+        }
+    }
+    Err(forsta_fel.unwrap_or_else(|| Fel::Nat("ingen källa att fråga".into())))
+}
+
+fn hamta_beskrivning(kalla: &Kalla) -> Result<Vec<u8>, Fel> {
+    let svar = fraga(kalla, MANIFESTFIL).call().map_err(natfel)?;
     let mut b = Vec::new();
     svar.into_reader().take(STORSTA_BESKRIVNING + 1).read_to_end(&mut b).map_err(|e| Fel::Nat(e.to_string()))?;
     if b.len() as u64 > STORSTA_BESKRIVNING {
@@ -223,18 +269,28 @@ fn hamta_beskrivning(kalla: &str) -> Result<Vec<u8>, Fel> {
     Ok(b)
 }
 
-/// Frågar källan om det finns en nyare version för den här datorn.
-fn sok(kalla: &str, plattform: &str) -> Result<(Option<Erbjudande>, Farskhet), Fel> {
-    let kuvert = hamta_beskrivning(kalla)?;
-    let manifest = oppna_kuvert(&kuvert, &nycklar())?;
-    let farskhet = granska_farskhet(&manifest, farskhetsminne().as_deref(), chrono::Utc::now())?;
-    Ok((manifest.erbjudande(KOMPONENT, plattform, Version::denna())?, farskhet))
+/// Frågar källorna om det finns en nyare version för den här datorn. Svarar också med vilken
+/// källa som svarade, så att filen hämtas därifrån.
+fn sok(kallor: &[Kalla], plattform: &str) -> Result<((Option<Erbjudande>, Farskhet), usize), Fel> {
+    forsta_som_svarar(kallor, |kalla| {
+        let kuvert = hamta_beskrivning(kalla)?;
+        let manifest = oppna_kuvert(&kuvert, &nycklar())?;
+        let farskhet = granska_farskhet(&manifest, farskhetsminne().as_deref(), chrono::Utc::now())?;
+        Ok((manifest.erbjudande(KOMPONENT, plattform, Version::denna())?, farskhet))
+    })
 }
 
 /// Hämtar `url` till filen `mal` (som skapas körbar). Tar aldrig emot mer än `storlek`
 /// byte. `fortsatt` frågas mellan bitarna; svarar den nej avbryts hämtningen.
+#[cfg(test)]
 fn hamta_fil(url: &str, mal: &Path, storlek: u64, hamtat: &AtomicU64, fortsatt: &dyn Fn() -> bool) -> Result<(), Fel> {
-    let svar = http().get(url).call().map_err(natfel)?;
+    let (adress, fil) = url.rsplit_once('/').map(|(a, f)| (format!("{a}/"), f)).unwrap_or((url.to_string(), ""));
+    hamta_fil_fran(&Kalla { adress, nyckel: None }, fil, mal, storlek, hamtat, fortsatt)
+}
+
+/// Hämtar `fil` från källan till filen `mal`, se `hamta_fil`.
+fn hamta_fil_fran(kalla: &Kalla, namn: &str, mal: &Path, storlek: u64, hamtat: &AtomicU64, fortsatt: &dyn Fn() -> bool) -> Result<(), Fel> {
+    let svar = fraga(kalla, namn).call().map_err(natfel)?;
     let mut las = svar.into_reader();
     let mut val = std::fs::OpenOptions::new();
     val.write(true).create(true).truncate(true);
@@ -626,7 +682,8 @@ pub struct Uppdatering {
 
 impl Uppdatering {
     /// Tar reda på hur installationen uppdateras och söker efter en ny version i bakgrunden.
-    pub fn starta() -> Self {
+    /// `robotar` är de kända robotarna (`("värd:port", nyckel)`): de frågas när vår server inte nås.
+    pub fn starta(robotar: &[(String, Option<String>)]) -> Self {
         // Där det inte finns något färdigt program att hämta undersöks ingenting.
         let installation = if plattform().is_some() { installation() } else { Installation::Ingen };
         let delat = Arc::new(Delat { lage: Mutex::new(Lage::Soker), hamtat: AtomicU64::new(0), omgang: AtomicU64::new(0) });
@@ -638,8 +695,8 @@ impl Uppdatering {
             (Some(plattform), Some(mal)) => {
                 let (tx, rx) = mpsc::channel();
                 let delat = delat.clone();
-                let kalla = kalla();
-                std::thread::spawn(move || arbetare(rx, &delat, &kalla, plattform, &mal));
+                let kallor = kallor(robotar);
+                std::thread::spawn(move || arbetare(rx, &delat, &kallor, plattform, &mal));
                 let _ = tx.send(Order::Sok);
                 Some(tx)
             }
@@ -799,13 +856,20 @@ impl Uppdatering {
 }
 
 /// Bakgrundstråden: söker och hämtar när knappen ber om det.
-fn arbetare(rx: mpsc::Receiver<Order>, delat: &Delat, kalla: &str, plattform: &str, mal: &Path) {
+fn arbetare(rx: mpsc::Receiver<Order>, delat: &Delat, kallor: &[Kalla], plattform: &str, mal: &Path) {
+    // Källan som senast svarade: filen hämtas därifrån i första hand.
+    let mut senast = 0usize;
     while let Ok(order) = rx.recv() {
         match order {
             Order::Sok => {
-                let svar = match sok(kalla, plattform) {
-                    Ok((Some(e), _)) => Lage::NyFinns(e),
-                    Ok((None, farskhet)) => Lage::Aktuell(farskhet),
+                let svar = match sok(kallor, plattform) {
+                    Ok(((erbjudande, farskhet), i)) => {
+                        senast = i;
+                        match erbjudande {
+                            Some(e) => Lage::NyFinns(e),
+                            None => Lage::Aktuell(farskhet),
+                        }
+                    }
                     Err(fel) => Lage::Onabar(fel),
                 };
                 let mut lage = delat.lage.lock().unwrap();
@@ -827,7 +891,24 @@ fn arbetare(rx: mpsc::Receiver<Order>, delat: &Delat, kalla: &str, plattform: &s
                     if let Some(mapp) = ny.parent() {
                         std::fs::create_dir_all(mapp).map_err(|e| Fel::Fil(e.to_string()))?;
                     }
-                    hamta_fil(&format!("{kalla}{}", e.fil), &ny, e.storlek, &delat.hamtat, &fortsatt)?;
+                    // Källan som svarade på sökningen först, sedan de andra. Bara nätfel går
+                    // vidare till nästa: en fil av fel storlek är fel var den än hämtas.
+                    let ordning: Vec<Kalla> = kallor.get(senast).into_iter().chain(kallor.iter().enumerate().filter(|(i, _)| *i != senast).map(|(_, k)| k)).cloned().collect();
+                    let mut sista = Fel::Nat("ingen källa att hämta från".into());
+                    let mut hamtad = false;
+                    for k in &ordning {
+                        match hamta_fil_fran(k, &e.fil, &ny, e.storlek, &delat.hamtat, &fortsatt) {
+                            Ok(()) => {
+                                hamtad = true;
+                                break;
+                            }
+                            Err(fel @ Fel::Nat(_)) => sista = fel,
+                            Err(fel) => return Err(fel),
+                        }
+                    }
+                    if !hamtad {
+                        return Err(sista);
+                    }
                     kontrollera_fil(&ny, e.storlek, &e.sha256)?;
                     provstarta(&ny, e.version)
                 })();
@@ -1098,6 +1179,71 @@ mod tester {
             }
         });
         format!("http://{adress}/fil")
+    }
+
+    /// En server som svarar med `innehall` och berättar vad den blev tillfrågad om.
+    fn lyssnande_server(innehall: Vec<u8>) -> (String, mpsc::Receiver<String>) {
+        let lyssnare = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let adress = lyssnare.local_addr().unwrap();
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            for mut s in lyssnare.incoming().flatten() {
+                let mut b = [0u8; 2048];
+                let n = s.read(&mut b).unwrap_or(0);
+                let _ = tx.send(String::from_utf8_lossy(&b[..n]).to_lowercase());
+                let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", innehall.len()).as_bytes());
+                let _ = s.write_all(&innehall);
+            }
+        });
+        (format!("{adress}"), rx)
+    }
+
+    /// Uppdatering oavsett WireGuard (Jonte 2026-12-03): vår server frågas först, sedan de kända
+    /// robotarna på sin styrport, med robotens nyckel i huvudet. Vår server får aldrig nyckeln.
+    #[test]
+    fn robotarna_fragas_nar_servern_inte_nas() {
+        let robotar = vec![("192.168.200.16:9000".to_string(), Some("HEMLIG-NYCKEL".to_string())), ("10.0.0.5:9000".to_string(), None)];
+        let alla = kallor(&robotar);
+        assert_eq!(alla.len(), 3);
+        assert_eq!(alla[0], Kalla { adress: kalla(), nyckel: None }, "vår server först, utan nyckel");
+        assert_eq!(alla[1], Kalla { adress: "http://192.168.200.16:9000/uppdatering/".into(), nyckel: Some("HEMLIG-NYCKEL".into()) });
+        assert_eq!(alla[2].adress, "http://10.0.0.5:9000/uppdatering/");
+        let manga: Vec<_> = (0..20).map(|i| (format!("10.0.0.{i}:9000"), None)).collect();
+        assert_eq!(kallor(&manga).len(), 1 + FLEST_ROBOTAR);
+
+        // Första källan svarar inte (ingen lyssnar): den andra, en robot, får frågan med nyckeln.
+        let dod = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();
+        let (robot, sett) = lyssnande_server(b"listan".to_vec());
+        let tva = [Kalla { adress: format!("http://{dod}/sentinant/"), nyckel: None }, Kalla { adress: format!("http://{robot}/uppdatering/"), nyckel: Some("HEMLIG-NYCKEL".into()) }];
+        let (svar, vilken) = forsta_som_svarar(&tva, hamta_beskrivning).unwrap();
+        assert_eq!((svar.as_slice(), vilken), (&b"listan"[..], 1));
+        let fraga = sett.recv().unwrap();
+        assert!(fraga.starts_with("get /uppdatering/uppdatering.json "), "{fraga}");
+        assert!(fraga.contains("x-robotnyckel: hemlig-nyckel"), "{fraga}");
+
+        // Filen hämtas på samma sätt, med nyckeln.
+        let d = provmapp("via-robot");
+        let hamtat = AtomicU64::new(0);
+        assert_eq!(hamta_fil_fran(&tva[1], "sentinant-lite-1-linux-x86_64", &d.join("ny"), 6, &hamtat, &|| true), Ok(()));
+        let fraga = sett.recv().unwrap();
+        assert!(fraga.starts_with("get /uppdatering/sentinant-lite-1-linux-x86_64 ") && fraga.contains("x-robotnyckel: hemlig-nyckel"), "{fraga}");
+        assert_eq!(std::fs::read(d.join("ny")).unwrap(), b"listan");
+
+        // En källa utan nyckel (vår server) får inget nyckelhuvud.
+        let (server, sett) = lyssnande_server(b"x".to_vec());
+        hamta_beskrivning(&Kalla { adress: format!("http://{server}/sentinant/"), nyckel: None }).unwrap();
+        assert!(!sett.recv().unwrap().contains("x-robotnyckel"));
+
+        // Svarar ingen gäller felet från den första källan.
+        let ingen = [Kalla { adress: format!("http://{dod}/a/"), nyckel: None }, Kalla { adress: format!("http://{dod}/b/"), nyckel: None }];
+        let mut fragade = Vec::new();
+        let fel = forsta_som_svarar(&ingen, |k| {
+            fragade.push(k.adress.clone());
+            Err::<(), _>(Fel::Nat(k.adress.clone()))
+        });
+        assert_eq!(fel, Err(Fel::Nat(format!("http://{dod}/a/"))));
+        assert_eq!(fragade.len(), 2, "alla källor provas");
+        let _ = std::fs::remove_dir_all(&d);
     }
 
     #[test]

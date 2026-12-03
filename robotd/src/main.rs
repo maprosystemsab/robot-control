@@ -48,7 +48,10 @@ async fn main() {
     // Nätverket: robotd LYSSNAR direkt på sin WireGuard-IP (se
     // PROJECT_SPEC.md §14) — ingen central reläserver längre. `bind_addr`
     // sätts i /etc/robotd/config.json, t.ex. "192.168.200.8:9000".
-    let mut server = server::spawn(cfg.bind_addr.clone());
+    // Uppdateringsservern (samma som firmwareuppdateringen använder): roboten skickar också
+    // vidare programmets uppdateringar därifrån, se `server::uppdatering_vidare`.
+    let uppdateringskalla = cfg.firmware.kalla.clone().filter(|k| !k.trim().is_empty()).unwrap_or_else(|| robotuppdatering::beskrivning::STANDARDKALLA.to_string());
+    let mut server = server::spawn_med_kalla(cfg.bind_addr.clone(), uppdateringskalla);
 
     // Länken till det redan körande Car_Client (se PROJECT_SPEC.md §13) i en
     // egen uppgift. Den tar Car_Client bara medan en klient är ansluten och

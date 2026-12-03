@@ -14,9 +14,10 @@ use std::time::{Duration, Instant};
 use axum::{
     extract::{
         ws::{Message, WebSocket, WebSocketUpgrade},
-        State,
+        Path, State,
     },
-    response::IntoResponse,
+    http::{header, StatusCode},
+    response::{IntoResponse, Response},
     routing::get,
     Router,
 };
@@ -50,6 +51,8 @@ struct AppState {
     /// true medan minst en klient är ansluten (styr Car_Client-länken).
     clients_tx: Arc<watch::Sender<bool>>,
     antal_tx: Arc<watch::Sender<usize>>,
+    /// Uppdateringsservern som roboten hämtar från åt programmet (se `uppdatering_vidare`).
+    uppdateringskalla: Arc<str>,
 }
 
 /// Förfrågningar från en klient som huvudloopen (main.rs) hanterar och
@@ -100,6 +103,11 @@ pub fn control_upgrade(ws: WebSocketUpgrade) -> axum::response::Response {
 /// "0.0.0.0:9000"). Körs i en egen task; returnerar handtag för
 /// huvudloopen i main.rs.
 pub fn spawn(bind_addr: String) -> ServerHandles {
+    spawn_med_kalla(bind_addr, robotuppdatering::beskrivning::STANDARDKALLA.to_string())
+}
+
+/// Som `spawn`, med adressen till uppdateringsservern (`firmware.kalla` i config.json).
+pub fn spawn_med_kalla(bind_addr: String, uppdateringskalla: String) -> ServerHandles {
     let (control_tx, control_rx) = mpsc::channel::<ControlCommand>(32);
     let (request_tx, request_rx) = mpsc::channel::<RobotRequest>(16);
     let (status_tx, mut status_rx) = mpsc::channel::<StatusUpdate>(16);
@@ -116,6 +124,7 @@ pub fn spawn(bind_addr: String) -> ServerHandles {
         latest_status: latest_status.clone(),
         clients_tx: Arc::new(clients_tx),
         antal_tx: Arc::new(antal_tx),
+        uppdateringskalla: uppdateringskalla.into(),
     };
 
     // Sprid varje ny status till alla anslutna klienters kanaler.
@@ -144,6 +153,7 @@ pub fn spawn(bind_addr: String) -> ServerHandles {
                     let broadcast_targets = broadcast_targets.clone();
                     async move { ws.on_upgrade(move |socket| handle_socket(socket, s, broadcast_targets)) }
                 }))
+                .route("/uppdatering/:fil", get(uppdatering_vidare))
                 .with_state(state);
 
             // Vid uppstart (robotd.service) kan WireGuard-adressen saknas en
@@ -427,6 +437,70 @@ async fn handle_socket(
     broadcast_targets.lock().await.retain(|t| !t.same_channel(&out_tx));
 }
 
+/// Paketet som den här roboten lämnar ut till programmet på datorn: bara SentinAnt Lite.
+/// Lite-robotar har ingen nyckel på styrporten, och Lite får vem som helst hämta, men
+/// SentinAnt (hela programmet) lämnas aldrig ut härifrån.
+const VIDARE_PAKET: &[&str] = &["sentinant-lite"];
+
+/// `GET /uppdatering/<fil>`: roboten hämtar uppdateringslistan eller en programfil från vår
+/// server och skickar den vidare till SentinAnt Lite på datorn (Jonte 2026-12-03), så att
+/// programmet kan uppdateras även när datorn inte är i vår tunnel. Programmet kontrollerar
+/// själv signatur och SHA-256; roboten lämnar bara ut det som den signerade listan nämner
+/// för SentinAnt Lite.
+async fn uppdatering_vidare(Path(fil): Path<String>, State(state): State<AppState>) -> Response {
+    use robotuppdatering::{beskrivning, vidare};
+    let kalla = state.uppdateringskalla.to_string();
+    if fil == beskrivning::MANIFESTFIL {
+        return match tokio::task::spawn_blocking(move || vidare::hamta_kuvert(&kalla)).await {
+            Ok(Ok(kuvert)) => ([(header::CONTENT_TYPE, "application/json"), (header::CACHE_CONTROL, "no-store")], kuvert).into_response(),
+            Ok(Err(fel)) => (StatusCode::BAD_GATEWAY, format!("roboten når inte uppdateringsservern: {fel:?}")).into_response(),
+            Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+        };
+    }
+    let oppnad = {
+        let (kalla, fil) = (kalla.clone(), fil.clone());
+        tokio::task::spawn_blocking(move || {
+            let kuvert = vidare::hamta_kuvert(&kalla)?;
+            let storlek = vidare::tillaten_fil(&kuvert, &beskrivning::nycklar(), VIDARE_PAKET, &fil)?;
+            Ok::<_, beskrivning::Fel>((storlek, vidare::oppna_fil(&kalla, &fil)?))
+        })
+        .await
+    };
+    let (storlek, mut lasare) = match oppnad {
+        Ok(Ok(x)) => x,
+        Ok(Err(beskrivning::Fel::Nat(fel))) => return (StatusCode::BAD_GATEWAY, format!("roboten når inte uppdateringsservern: {fel}")).into_response(),
+        Ok(Err(_)) => return (StatusCode::NOT_FOUND, "filen lämnas inte ut").into_response(),
+        Err(_) => return StatusCode::INTERNAL_SERVER_ERROR.into_response(),
+    };
+    tracing::info!("Uppdatering via roboten: {fil} ({storlek} byte) skickas vidare.");
+    // Läsningen är blockerande: en egen tråd läser och skickar bitarna hit. Aldrig mer än
+    // den storlek listan anger.
+    let (tx, rx) = mpsc::channel::<Result<Vec<u8>, std::io::Error>>(8);
+    tokio::task::spawn_blocking(move || {
+        use std::io::Read;
+        let mut kvar = storlek;
+        let mut bit = vec![0u8; 64 * 1024];
+        while kvar > 0 {
+            let vill = bit.len().min(kvar as usize);
+            match lasare.read(&mut bit[..vill]) {
+                Ok(0) => break,
+                Ok(n) => {
+                    kvar -= n as u64;
+                    if tx.blocking_send(Ok(bit[..n].to_vec())).is_err() {
+                        return;
+                    }
+                }
+                Err(e) => {
+                    let _ = tx.blocking_send(Err(e));
+                    return;
+                }
+            }
+        }
+    });
+    let strom = futures_util::stream::unfold(rx, |mut rx| async move { rx.recv().await.map(|bit| (bit, rx)) });
+    ([(header::CONTENT_TYPE, "application/octet-stream".to_string()), (header::CONTENT_LENGTH, storlek.to_string()), (header::CACHE_CONTROL, "no-store".to_string())], axum::body::Body::from_stream(strom)).into_response()
+}
+
 fn random_code() -> String {
     use rand::Rng;
     const CHARS: &[u8] = b"ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
@@ -438,6 +512,50 @@ fn random_code() -> String {
 mod tests {
     use super::*;
     use tokio_tungstenite::tungstenite::Message as WsMessage;
+
+    /// Uppdatering via roboten (Jonte 2026-12-03): listan skickas vidare från uppdateringsservern
+    /// utan nyckel (Lite-robotar har ingen), men en fil som listan inte nämner, eller en lista
+    /// som inte är signerad av oss, lämnas inte ut. Vilka paket som lämnas ut provas i
+    /// robotuppdatering::vidare (en Lite-robot lämnar aldrig ut SentinAnt).
+    #[tokio::test]
+    async fn uppdatering_via_roboten_lamnar_bara_ut_listan_och_listans_filer() {
+        use std::io::{Read, Write};
+        assert_eq!(VIDARE_PAKET, &["sentinant-lite"], "en Lite-robot får bara lämna ut Lite");
+        let lista = br#"{"manifest":"{}","signaturer":[]}"#.to_vec();
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let kalla = format!("http://{}/sentinant/", l.local_addr().unwrap());
+        let svar = lista.clone();
+        std::thread::spawn(move || {
+            for mut s in l.incoming().flatten() {
+                let mut b = [0u8; 2048];
+                let _ = s.read(&mut b);
+                let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", svar.len()).as_bytes());
+                let _ = s.write_all(&svar);
+            }
+        });
+        let port = 45_000 + (std::process::id() % 1000) as u16;
+        let _handles = spawn_med_kalla(format!("127.0.0.1:{port}"), kalla);
+        tokio::time::sleep(Duration::from_millis(150)).await;
+        let hamta = |fil: &'static str| async move {
+            tokio::task::spawn_blocking(move || {
+                let mut s = std::net::TcpStream::connect(("127.0.0.1", port)).unwrap();
+                s.write_all(format!("GET /uppdatering/{fil} HTTP/1.1\r\nHost: x\r\nConnection: close\r\n\r\n").as_bytes()).unwrap();
+                let mut allt = Vec::new();
+                let _ = s.read_to_end(&mut allt);
+                let text = String::from_utf8_lossy(&allt).to_string();
+                let kod: u16 = text.split_whitespace().nth(1).and_then(|k| k.parse().ok()).unwrap_or(0);
+                (kod, text.split("\r\n\r\n").nth(1).unwrap_or("").to_string())
+            })
+            .await
+            .unwrap()
+        };
+        let (kod, kropp) = hamta("uppdatering.json").await;
+        assert_eq!(kod, 200);
+        assert!(kropp.contains("signaturer"), "listan skickas vidare: {kropp}");
+        assert_eq!(hamta("sentinant-lite-0.1.0-1-linux-x86_64").await.0, 404, "listan är inte signerad av oss");
+        assert_eq!(hamta("sentinant-0.1.0-1-linux-x86_64").await.0, 404);
+        assert_eq!(hamta("uppdatering.json.bak").await.0, 404);
+    }
 
     async fn connect_client(port: u16) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>> {
         let url = format!("ws://127.0.0.1:{port}/ws");

@@ -183,7 +183,9 @@ impl App {
             logs: Vec::new(),
             logs_message: String::new(),
             logo: None,
-            uppdatering: uppdatering::Uppdatering::starta(),
+            // De kända robotarna får frågas om uppdateringar när vår server inte nås (datorn i
+            // en annan WireGuard). Robotar med SentinAnt Lite har ingen nyckel på styrporten.
+            uppdatering: uppdatering::Uppdatering::starta(&load_known_robots().iter().map(|r| (if r.contains(':') { r.clone() } else { format!("{r}:9000") }, None)).collect::<Vec<_>>()),
             started: Instant::now(),
             screenshot_requested: false,
         }
