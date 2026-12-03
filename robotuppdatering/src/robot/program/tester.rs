@@ -261,6 +261,8 @@ impl Rigg {
     fn uppdatera(&self) -> ProgramLage {
         assert_eq!(self.sok(), ProgramLage::NyFinns { version: NY.into(), nyheter: "Snabbare start".into() });
         let fore = self.u().klara_order();
+        // En färsk lägesbild ska finnas (på en hårt belastad dator kan "huvudloopen" ha stått still).
+        self.tills(|_| self.u().delat.bild().is_some());
         self.u().uppdatera(NY).unwrap();
         self.vanta(fore)
     }

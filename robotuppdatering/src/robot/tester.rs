@@ -231,7 +231,9 @@ fn hela_varvet() {
     let fore = r.u.klara_order();
     r.u.uppdatera("30.33").unwrap();
     r.tills(|s| s.lage.pagar());
-    assert!(r.d.join("rot").join(PAGARFIL).exists());
+    // Filen läggs strax efter att läget blivit "pågår": vänta in den (provet föll annars
+    // någon gång av tjugo när datorn var belastad).
+    r.tills(|_| r.d.join("rot").join(PAGARFIL).exists());
     assert!(r.u.pagar() && r.u.uppdatera("30.33").is_err());
     assert_eq!(r.vanta(fore), FirmwareLage::Klar { version: "30.33".into(), fran: "30.32".into(), anmarkningar: vec![] });
     assert!(!r.d.join("rot").join(PAGARFIL).exists());
