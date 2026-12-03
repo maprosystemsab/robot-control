@@ -281,8 +281,10 @@ fn felfras(fel: &Fel) -> String {
 }
 
 impl Delat {
-    fn kalla(&self) -> String {
-        format!("{}/", self.inst.kalla.trim().trim_end_matches('/'))
+    /// Källorna: den inställda (vår server i tunneln) och sedan den öppna på internet, så att
+    /// roboten kan uppdateras även när den inte är i vår tunnel (Jonte 2026-12-03).
+    fn kallor(&self) -> Vec<String> {
+        beskrivning::kallor(&self.inst.kalla)
     }
 
     fn variant(&self) -> Result<Variant, String> {
@@ -330,12 +332,15 @@ impl Delat {
 
     /// Hämtar listan, kontrollerar signatur och färskhet.
     fn hamta_lista(&self) -> Result<(Manifest, String), Fel> {
-        let svar = http().get(&format!("{}{MANIFESTFIL}", self.kalla())).call().map_err(natfel)?;
-        let mut b = Vec::new();
-        svar.into_reader().take(beskrivning::STORSTA_BESKRIVNING + 1).read_to_end(&mut b).map_err(|e| Fel::Nat(e.to_string()))?;
-        if b.len() as u64 > beskrivning::STORSTA_BESKRIVNING {
-            return Err(Fel::Kuvert);
-        }
+        let b = beskrivning::fran_nagon(&self.kallor(), |kalla| {
+            let svar = http().get(&format!("{kalla}{MANIFESTFIL}")).call().map_err(natfel)?;
+            let mut b = Vec::new();
+            svar.into_reader().take(beskrivning::STORSTA_BESKRIVNING + 1).read_to_end(&mut b).map_err(|e| Fel::Nat(e.to_string()))?;
+            if b.len() as u64 > beskrivning::STORSTA_BESKRIVNING {
+                return Err(Fel::Kuvert);
+            }
+            Ok(b)
+        })?;
         let manifest = beskrivning::oppna_kuvert(&b, &godkanda_nycklar())?;
         let farskhet = beskrivning::granska_farskhet(&manifest, Some(&self.inst.mapp.join("sett.json")), chrono::Utc::now())?;
         Ok((manifest, farskhet.skapad))
@@ -445,7 +450,11 @@ impl Delat {
     }
 
     fn hamta_fil(&self, e: &Erbjudande<FwVersion>, mal: &Path) -> Result<(), Fel> {
-        let svar = http().get(&format!("{}{}", self.kalla(), e.fil)).call().map_err(natfel)?;
+        beskrivning::fran_nagon(&self.kallor(), |kalla| self.hamta_fil_fran(kalla, e, mal))
+    }
+
+    fn hamta_fil_fran(&self, kalla: &str, e: &Erbjudande<FwVersion>, mal: &Path) -> Result<(), Fel> {
+        let svar = http().get(&format!("{kalla}{}", e.fil)).call().map_err(natfel)?;
         let mut las = svar.into_reader();
         let mut fil = std::fs::File::create(mal).map_err(|e| Fel::Fil(e.to_string()))?;
         let mut bit = vec![0u8; 64 * 1024];

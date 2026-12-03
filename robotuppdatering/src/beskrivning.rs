@@ -43,6 +43,17 @@ use serde::Deserialize;
 /// Vår server i tunneln. Mappen innehåller `uppdatering.json` och filerna den nämner.
 pub const STANDARDKALLA: &str = "http://192.168.200.1:8088/sentinant/";
 pub const MANIFESTFIL: &str = "uppdatering.json";
+/// Samma mapp, öppet på internet (Jonte 2026-12-03: uppdateringen ska fungera inifrån programmet
+/// oavsett vilken WireGuard datorn och roboten är i). Listan är signerad och varje fil
+/// kontrolleras mot den, så det spelar ingen roll att källan är öppen. SentinAnts programfiler
+/// ligger där bara krypterade ([`KRYPTERAD`]).
+pub const INTERNETKALLA: &str = "https://maprosystemsab.github.io/sentinant/uppdatering/";
+/// Ändelsen på en krypterad kopia av en fil i listan: `<fil>.krypt` ([`kryptera`]).
+pub const KRYPTERAD: &str = ".krypt";
+/// Så mycket större är den krypterade filen (märke, engångsvärde och kontrollkod).
+pub const KRYPT_TILLAGG: u64 = 4 + 12 + 16;
+const KRYPT_MARKE: &[u8; 4] = b"SAK1";
+
 /// Vägen på en robots styrport där robotd skickar vidare listan och filerna från servern
 /// (se `vidare.rs`), med snedstreck sist. Programmet frågar där när servern inte nås.
 pub const VIDARE_VAG: &str = "/uppdatering/";
@@ -174,6 +185,68 @@ pub fn oppna_kuvert(kuvert: &[u8], nycklar: &[[u8; 32]]) -> Result<Manifest, Fel
         return Err(Fel::Format(format));
     }
     serde_json::from_slice(text).map_err(|e| Fel::Manifest(e.to_string()))
+}
+
+/// Källorna i den ordning de provas: `forst` (vår server i tunneln, eller den som är inställd)
+/// och sedan den öppna på internet. Alltid med snedstreck sist, aldrig samma två gånger.
+/// En källa på den egna datorn (127.0.0.1, localhost) är ett prov: då frågas aldrig internet.
+pub fn kallor(forst: &str) -> Vec<String> {
+    let med = |k: &str| format!("{}/", k.trim().trim_end_matches('/'));
+    let mut alla = vec![med(forst)];
+    let prov = ["http://127.0.0.1", "http://localhost", "http://[::1]"].iter().any(|p| alla[0].starts_with(p));
+    if !prov && !alla.contains(&med(INTERNETKALLA)) {
+        alla.push(med(INTERNETKALLA));
+    }
+    alla
+}
+
+/// Provar källorna i tur och ordning. Bara nätfel (källan nås inte, eller svarar med fel) går
+/// vidare till nästa källa; lyckas ingen gäller felet från den första.
+pub fn fran_nagon<T>(kallor: &[String], mut prova: impl FnMut(&str) -> Result<T, Fel>) -> Result<T, Fel> {
+    let mut forsta_fel = None;
+    for k in kallor {
+        match prova(k) {
+            Ok(svar) => return Ok(svar),
+            Err(fel @ Fel::Nat(_)) => {
+                forsta_fel.get_or_insert(fel);
+            }
+            Err(fel) => return Err(fel),
+        }
+    }
+    Err(forsta_fel.unwrap_or_else(|| Fel::Nat("ingen källa att fråga".into())))
+}
+
+/// Krypterar en programfil med programmets inbyggda nyckel (ChaCha20-Poly1305), så att kopian
+/// kan ligga öppet på internet: bara den som redan har programmet kan öppna den.
+/// Formen är märket `SAK1`, ett engångsvärde på 12 byte och sedan den krypterade filen med
+/// kontrollkod. Den dekrypterade filen kontrolleras ändå mot listans SHA-256 som vanligt.
+pub fn kryptera(nyckel: &[u8; 32], klartext: &[u8]) -> Result<Vec<u8>, Fel> {
+    use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
+    use ring::rand::SecureRandom;
+    let mut engang = [0u8; 12];
+    ring::rand::SystemRandom::new().fill(&mut engang).map_err(|_| Fel::Fil("slumptal saknas".into()))?;
+    let k = LessSafeKey::new(UnboundKey::new(&CHACHA20_POLY1305, nyckel).map_err(|_| Fel::Fil("nyckeln".into()))?);
+    let mut ut = Vec::with_capacity(klartext.len() + KRYPT_TILLAGG as usize);
+    ut.extend_from_slice(KRYPT_MARKE);
+    ut.extend_from_slice(&engang);
+    let mut data = klartext.to_vec();
+    k.seal_in_place_append_tag(Nonce::assume_unique_for_key(engang), Aad::empty(), &mut data).map_err(|_| Fel::Fil("krypteringen".into()))?;
+    ut.extend_from_slice(&data);
+    Ok(ut)
+}
+
+/// Öppnar en fil som [`kryptera`] gjort. Fel nyckel eller en ändrad fil ger `Kontrollsumma`.
+pub fn dekryptera(nyckel: &[u8; 32], krypterat: &[u8]) -> Result<Vec<u8>, Fel> {
+    use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
+    if krypterat.len() < KRYPT_TILLAGG as usize || &krypterat[..4] != KRYPT_MARKE {
+        return Err(Fel::Kontrollsumma);
+    }
+    let engang: [u8; 12] = krypterat[4..16].try_into().map_err(|_| Fel::Kontrollsumma)?;
+    let k = LessSafeKey::new(UnboundKey::new(&CHACHA20_POLY1305, nyckel).map_err(|_| Fel::Kontrollsumma)?);
+    let mut data = krypterat[16..].to_vec();
+    let klar = k.open_in_place(Nonce::assume_unique_for_key(engang), Aad::empty(), &mut data).map_err(|_| Fel::Kontrollsumma)?.len();
+    data.truncate(klar);
+    Ok(data)
 }
 
 /// Ett filnamn i beskrivningen får bara vara ett namn: inga mappar, ingen adress.
@@ -338,6 +411,42 @@ mod tester {
             assert_eq!(jamfor_versioner(skrap, "30.33"), None, "{skrap:?}");
             assert_eq!(jamfor_versioner("30.33", skrap), None, "{skrap:?}");
         }
+    }
+
+    #[test]
+    fn krypterad_fil_gar_bara_att_oppna_med_ratt_nyckel() {
+        let (nyckel, annan) = ([7u8; 32], [8u8; 32]);
+        let fil: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+        let k = kryptera(&nyckel, &fil).unwrap();
+        assert_eq!(k.len() as u64, fil.len() as u64 + KRYPT_TILLAGG);
+        assert_ne!(&k[16..116], &fil[..100], "innehållet syns inte");
+        assert_eq!(dekryptera(&nyckel, &k).unwrap(), fil);
+        assert_ne!(kryptera(&nyckel, &fil).unwrap(), k, "nytt engångsvärde varje gång");
+        assert_eq!(dekryptera(&annan, &k), Err(Fel::Kontrollsumma), "fel nyckel");
+        let mut andrad = k.clone();
+        andrad[5000] ^= 1;
+        assert_eq!(dekryptera(&nyckel, &andrad), Err(Fel::Kontrollsumma), "ändrad fil");
+        assert_eq!(dekryptera(&nyckel, &fil), Err(Fel::Kontrollsumma), "inte krypterad alls");
+        assert_eq!(dekryptera(&nyckel, &k[..20]), Err(Fel::Kontrollsumma));
+        assert_eq!(dekryptera(&nyckel, &kryptera(&nyckel, b"").unwrap()).unwrap(), b"");
+    }
+
+    #[test]
+    fn internet_ar_alltid_sista_kallan() {
+        assert_eq!(kallor(STANDARDKALLA), vec![STANDARDKALLA.to_string(), INTERNETKALLA.to_string()]);
+        assert_eq!(kallor("http://10.0.0.1:8088/x"), vec!["http://10.0.0.1:8088/x/".to_string(), INTERNETKALLA.to_string()]);
+        assert_eq!(kallor(INTERNETKALLA.trim_end_matches('/')), vec![INTERNETKALLA.to_string()], "inte två gånger");
+        assert!(INTERNETKALLA.starts_with("https://") && INTERNETKALLA.ends_with('/'));
+        // En källa på den egna datorn är ett prov: då frågas aldrig internet.
+        assert_eq!(kallor("http://127.0.0.1:4000/sentinant"), vec!["http://127.0.0.1:4000/sentinant/".to_string()]);
+        assert_eq!(kallor("http://localhost:4000/s/").len(), 1);
+        // Nätfel går vidare till nästa källa, andra fel gör det inte, och första felet gäller.
+        let tva = vec!["a".to_string(), "b".to_string()];
+        assert_eq!(fran_nagon(&tva, |k| if k == "a" { Err(Fel::Nat("nere".into())) } else { Ok(k.to_string()) }), Ok("b".to_string()));
+        assert_eq!(fran_nagon(&tva, |k| Err::<(), _>(Fel::Nat(k.into()))), Err(Fel::Nat("a".into())));
+        let mut fragade = 0;
+        assert_eq!(fran_nagon(&tva, |_| { fragade += 1; Err::<(), _>(Fel::Signatur) }), Err(Fel::Signatur));
+        assert_eq!(fragade, 1, "en lista med fel signatur är fel var den än hämtas");
     }
 
     #[test]

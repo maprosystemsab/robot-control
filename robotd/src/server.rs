@@ -449,20 +449,21 @@ const VIDARE_PAKET: &[&str] = &["sentinant-lite"];
 /// för SentinAnt Lite.
 async fn uppdatering_vidare(Path(fil): Path<String>, State(state): State<AppState>) -> Response {
     use robotuppdatering::{beskrivning, vidare};
-    let kalla = state.uppdateringskalla.to_string();
+    // Vår server i tunneln först, sedan den öppna källan på internet.
+    let kallor = beskrivning::kallor(&state.uppdateringskalla);
     if fil == beskrivning::MANIFESTFIL {
-        return match tokio::task::spawn_blocking(move || vidare::hamta_kuvert(&kalla)).await {
+        return match tokio::task::spawn_blocking(move || vidare::hamta_kuvert_fran_nagon(&kallor)).await {
             Ok(Ok(kuvert)) => ([(header::CONTENT_TYPE, "application/json"), (header::CACHE_CONTROL, "no-store")], kuvert).into_response(),
             Ok(Err(fel)) => (StatusCode::BAD_GATEWAY, format!("roboten når inte uppdateringsservern: {fel:?}")).into_response(),
             Err(_) => StatusCode::INTERNAL_SERVER_ERROR.into_response(),
         };
     }
     let oppnad = {
-        let (kalla, fil) = (kalla.clone(), fil.clone());
+        let fil = fil.clone();
         tokio::task::spawn_blocking(move || {
-            let kuvert = vidare::hamta_kuvert(&kalla)?;
+            let kuvert = vidare::hamta_kuvert_fran_nagon(&kallor)?;
             let storlek = vidare::tillaten_fil(&kuvert, &beskrivning::nycklar(), VIDARE_PAKET, &fil)?;
-            Ok::<_, beskrivning::Fel>((storlek, vidare::oppna_fil(&kalla, &fil)?))
+            Ok::<_, beskrivning::Fel>((storlek, vidare::oppna_fil_fran_nagon(&kallor, &fil)?))
         })
         .await
     };

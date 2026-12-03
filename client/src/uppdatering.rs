@@ -226,9 +226,10 @@ pub struct Kalla {
 /// Högst så här många robotar frågas (varje som inte svarar kostar några sekunder).
 const FLEST_ROBOTAR: usize = 6;
 
-/// Källorna i den ordning de provas: vår server först, sedan robotarna (`("värd:port", nyckel)`).
+/// Källorna i den ordning de provas: vår server i tunneln, den öppna på internet och sedan
+/// robotarna (`("värd:port", nyckel)`). SentinAnt Lite ligger okrypterat på alla källor.
 pub fn kallor(robotar: &[(String, Option<String>)]) -> Vec<Kalla> {
-    let mut alla = vec![Kalla { adress: kalla(), nyckel: None }];
+    let mut alla: Vec<Kalla> = karna::kallor(&kalla()).into_iter().map(|adress| Kalla { adress, nyckel: None }).collect();
     for (adress, nyckel) in robotar.iter().take(FLEST_ROBOTAR) {
         alla.push(Kalla { adress: format!("http://{adress}{}", karna::VIDARE_VAG), nyckel: nyckel.clone() });
     }
@@ -1204,12 +1205,13 @@ mod tester {
     fn robotarna_fragas_nar_servern_inte_nas() {
         let robotar = vec![("192.168.200.16:9000".to_string(), Some("HEMLIG-NYCKEL".to_string())), ("10.0.0.5:9000".to_string(), None)];
         let alla = kallor(&robotar);
-        assert_eq!(alla.len(), 3);
+        assert_eq!(alla.len(), 4);
         assert_eq!(alla[0], Kalla { adress: kalla(), nyckel: None }, "vår server först, utan nyckel");
-        assert_eq!(alla[1], Kalla { adress: "http://192.168.200.16:9000/uppdatering/".into(), nyckel: Some("HEMLIG-NYCKEL".into()) });
-        assert_eq!(alla[2].adress, "http://10.0.0.5:9000/uppdatering/");
+        assert_eq!(alla[1], Kalla { adress: karna::INTERNETKALLA.into(), nyckel: None }, "sedan internet, utan nyckel");
+        assert_eq!(alla[2], Kalla { adress: "http://192.168.200.16:9000/uppdatering/".into(), nyckel: Some("HEMLIG-NYCKEL".into()) });
+        assert_eq!(alla[3].adress, "http://10.0.0.5:9000/uppdatering/");
         let manga: Vec<_> = (0..20).map(|i| (format!("10.0.0.{i}:9000"), None)).collect();
-        assert_eq!(kallor(&manga).len(), 1 + FLEST_ROBOTAR);
+        assert_eq!(kallor(&manga).len(), 2 + FLEST_ROBOTAR);
 
         // Första källan svarar inte (ingen lyssnar): den andra, en robot, får frågan med nyckeln.
         let dod = std::net::TcpListener::bind("127.0.0.1:0").unwrap().local_addr().unwrap();

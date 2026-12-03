@@ -22,15 +22,22 @@ pub const HUVUD_NYCKEL: &str = beskrivning::VIDARE_HUVUD_NYCKEL;
 
 /// Storleken på `fil` om roboten får lämna ut den: namnet är ett rent filnamn, listan är
 /// signerad med någon av `nycklar`, och filen hör till något av paketen i `komponenter`.
+///
+/// `<fil>.krypt` är den krypterade kopian av en fil i listan ([`beskrivning::kryptera`]): den
+/// lämnas ut på samma villkor och är [`beskrivning::KRYPT_TILLAGG`] byte större.
 pub fn tillaten_fil(kuvert: &[u8], nycklar: &[[u8; 32]], komponenter: &[&str], fil: &str) -> Result<u64, Fel> {
     if !beskrivning::giltigt_filnamn(fil) {
         return Err(Fel::Manifest("otillåtet filnamn".into()));
     }
+    let (namn, tillagg) = match fil.strip_suffix(beskrivning::KRYPTERAD) {
+        Some(namn) => (namn, beskrivning::KRYPT_TILLAGG),
+        None => (fil, 0),
+    };
     let manifest = beskrivning::oppna_kuvert(kuvert, nycklar)?;
     for komponent in komponenter {
         for f in manifest.paket.get(*komponent).into_iter().flat_map(|p| p.filer.values()) {
-            if f.fil == fil {
-                return Ok(f.kontrollerad()?.0);
+            if f.fil == namn {
+                return Ok(f.kontrollerad()?.0 + tillagg);
             }
         }
     }
@@ -50,6 +57,16 @@ fn natfel(e: ureq::Error) -> Fel {
 
 fn med_snedstreck(kalla: &str) -> String {
     format!("{}/", kalla.trim().trim_end_matches('/'))
+}
+
+/// Som [`hamta_kuvert`], från den första av källorna som svarar (vår server, sedan internet).
+pub fn hamta_kuvert_fran_nagon(kallor: &[String]) -> Result<Vec<u8>, Fel> {
+    beskrivning::fran_nagon(kallor, hamta_kuvert)
+}
+
+/// Som [`oppna_fil`], från den första av källorna som svarar.
+pub fn oppna_fil_fran_nagon(kallor: &[String], fil: &str) -> Result<Box<dyn Read + Send + Sync + 'static>, Fel> {
+    beskrivning::fran_nagon(kallor, |kalla| oppna_fil(kalla, fil))
 }
 
 /// Hämtar listan (kuvertet med signaturer) från uppdateringsservern, oöppnad.
@@ -91,6 +108,10 @@ mod tester {
         assert_eq!(tillaten_fil(&kuvert, &[publik], &["sentinant-lite"], "sentinant-lite-0.1.0-1-windows-x86_64.exe"), Ok(22));
         assert!(matches!(tillaten_fil(&kuvert, &[publik], &["sentinant-lite"], "sentinant-0.1.0-1-linux-x86_64"), Err(Fel::Manifest(_))), "Lite-roboten får inte lämna ut SentinAnt");
         assert!(matches!(tillaten_fil(&kuvert, &[publik], &["sentinant"], "firmware-31.3-robant.elf"), Err(Fel::Manifest(_))));
+        // Den krypterade kopian lämnas ut på samma villkor, och är 32 byte större.
+        assert_eq!(tillaten_fil(&kuvert, &[publik], &["sentinant"], "sentinant-0.1.0-1-linux-x86_64.krypt"), Ok(11 + beskrivning::KRYPT_TILLAGG));
+        assert!(matches!(tillaten_fil(&kuvert, &[publik], &["sentinant-lite"], "sentinant-0.1.0-1-linux-x86_64.krypt"), Err(Fel::Manifest(_))));
+        assert!(matches!(tillaten_fil(&kuvert, &[publik], &["sentinant"], "sentinant-0.1.0-1-linux-x86_64.krypt.krypt"), Err(Fel::Manifest(_))));
         // Filer som listan inte nämner, och allt som inte är ett rent filnamn.
         for namn in ["annat.bin", "../uppdatering.json", "sentinant/../x", "", ".dold", "http://x/y", "a b"] {
             assert!(matches!(tillaten_fil(&kuvert, &[publik], &["sentinant", "sentinant-lite"], namn), Err(Fel::Manifest(_))), "{namn:?}");
