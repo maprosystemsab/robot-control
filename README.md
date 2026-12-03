@@ -158,6 +158,42 @@ godkänns bara av ett program byggt med `--features provnyckel`. Ett sådant pro
 PROVBYGGE i `--version` och i rött på startskärmen, och varken `install_client.sh`,
 `bygg_paket.sh`, `bygg_windows.sh` eller `publicera_lite.sh` tar i det.
 
+### Robotens program (robotd)
+
+Under Inställningar, under "Robotens firmware", finns rutan **Robotens program**: versionen
+som kör på roboten, **Sök ny version** och **Uppdatera robotens program**. Roboten gör allt
+själv; appen skickar bara "sök" och "uppdatera" och visar robotens besked.
+
+- Robotens post i listan heter `robotd-lite`, med en fil per plattform (`linux-aarch64`).
+  Listan, signaturen och källorna är desamma som för appen och firmwaren.
+- Roboten hämtar filen, kontrollerar storlek och SHA-256, att det är ett program för dess
+  dator och inget provbygge, och provstartar den (`--version` ska ge den utlovade versionen).
+- Den gamla programfilen sparas som `<program>.gammal`, den nya byts in med `rename`, och
+  robotd avslutar sig så att systemd startar den nya versionen.
+- **Den nya versionen måste bekräfta att den fungerar** (huvudloopen går, styrporten tar
+  emot, styrkortet svarar genom Car_Client). Gör den inte det inom tre minuter byter en
+  systemd-klocka, som robotd skrev före bytet och som kör den *gamla* programfilen
+  (`robotd --aterstall-om-obekraftad`), tillbaka och startar om tjänsten. Det gäller också
+  en version som kraschar direkt, som hänger, och om roboten startas om under väntan.
+  Appen visar då "Roboten gick tillbaka till den förra versionen".
+- Spärrarna är firmwarens: roboten ska stå still, AKTIVERA av, bara föraren ansluten, och
+  styrkortet får inte hålla på att uppdateras.
+- En robotd som byggts på roboten utan git uppger bara `0.1.0`. En sådan version går inte
+  att jämföra och räknas som äldre än allt i listan; `uppdatera.sh` och `skicka_robotd.sh`
+  skickar därför med byggnumret (`ROBOTD_BYGGE`).
+- Car_Client följer inte med: den byggs på roboten som förut.
+
+Koden: `robotuppdatering/src/robot/program/` (gemensam med SentinAnt), `robotd/src/robotprogram.rs`
+och `client/src/robotprogram.rs`. Publicera: `bash scripts/publicera_robotd_lite.sh --nyheter "…"`
+(korsbygger för aarch64 ur git, signerar, skickar ingenting). Prov utan hårdvara:
+
+```bash
+cargo test -p robotuppdatering --features robot
+cargo build -p robotd --features provnyckel && python3 scripts/testa_robotprogram_latsas.py
+cargo build -p robotd      # efteråt: inget provbygge kvar i target
+```
+Inte provat på en riktig robot än (2026-12-03).
+
 ## Innehåll
 
 | Mapp | Vad |

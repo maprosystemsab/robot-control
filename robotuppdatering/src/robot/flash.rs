@@ -36,7 +36,7 @@ pub enum Flashare {
     Kommando { program: PathBuf, arbetsmapp: PathBuf },
 }
 
-fn finns_i_path(namn: &str) -> bool {
+pub(super) fn finns_i_path(namn: &str) -> bool {
     std::env::var_os("PATH").is_some_and(|p| std::env::split_paths(&p).any(|d| d.join(namn).is_file()))
 }
 
@@ -61,7 +61,7 @@ fn ar_root(status: &str) -> bool {
 }
 
 /// Kör ett kommando med all utskrift till `logg`. `Err` har de sista raderna ur loggen.
-fn kor(kommando: &mut Command, logg: &Path, langst: Duration) -> Result<(), String> {
+pub(super) fn kor(kommando: &mut Command, logg: &Path, langst: Duration) -> Result<(), String> {
     let ut = std::fs::OpenOptions::new().create(true).append(true).open(logg).map_err(|e| format!("loggen {} går inte att skriva: {e}", logg.display()))?;
     // Loggen fylls på av varje körning: felet ska bara citera det den här körningen skrev.
     let fore = ut.metadata().map_or(0, |m| m.len()) as usize;

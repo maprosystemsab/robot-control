@@ -19,6 +19,7 @@
 //! hur det gick.
 
 pub mod flash;
+pub mod program;
 
 use std::collections::BTreeMap;
 use std::io::{Read, Write};

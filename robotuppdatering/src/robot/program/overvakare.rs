@@ -1,0 +1,175 @@
+//! Övervakaren: det som går tillbaka till robotens förra program när det nya inte bekräftat
+//! att det fungerar. Den får inte bero på det nya programmet, så den består av två
+//! systemd-enheter som skrivs FÖRE bytet:
+//!
+//! - `robotprogram-aterstall-<paket>.timer`: löser ut en gång, tidsgränsen efter att den
+//!   startats. Den är påslagen (`enable`), så efter en omstart av hela roboten startar
+//!   systemd den igen och tiden räknas om från början.
+//! - `robotprogram-aterstall-<paket>.service`: kör den GAMLA programfilen (den som sparats
+//!   bredvid programmet) med `--aterstall-om-obekraftad <tillståndsfil>`.
+//!
+//! Enheterna ligger i `/etc/systemd/system` (inte i `/run`), annars försvinner de om
+//! strömmen bryts under väntan. Bekräftelsen och återgången tar bort dem.
+//!
+//! `systemctl` och filsystemets rot går att byta ut, så att proven kan köra hela varvet i en
+//! tillfällig mapp utan att röra datorns riktiga systemd.
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::Duration;
+
+use crate::robot::flash::kor;
+
+pub(super) struct Overvakare {
+    pub systemctl: PathBuf,
+    /// Filsystemets rot ("/"; annat bara i prov).
+    pub rot: PathBuf,
+    /// Paketets namn: två robotd på samma robot (båda lägena) får var sin övervakare.
+    pub komponent: String,
+    /// Där systemctl:s utskrifter hamnar.
+    pub logg: PathBuf,
+}
+
+const LANGST: Duration = Duration::from_secs(60);
+
+/// Ett argument i `ExecStart=`: inom citattecken, med systemd:s egna tecken skyddade.
+fn citera(text: &str) -> String {
+    let mut ut = String::from("\"");
+    for c in text.chars() {
+        match c {
+            '"' | '\\' => {
+                ut.push('\\');
+                ut.push(c);
+            }
+            '%' => ut.push_str("%%"),
+            '$' => ut.push_str("$$"),
+            c => ut.push(c),
+        }
+    }
+    ut.push('"');
+    ut
+}
+
+/// Skriver filen och ser till att den ligger på disken.
+fn skriv(fil: &Path, text: &str) -> Result<(), String> {
+    std::fs::File::create(fil).and_then(|mut f| f.write_all(text.as_bytes()).and_then(|()| f.sync_all())).map_err(|e| format!("{} går inte att skriva: {e}", fil.display()))
+}
+
+/// Ser till att mappens innehåll (nya namn, borttagna namn) ligger på disken.
+pub(super) fn synka_mapp(mapp: &Path) {
+    if let Ok(f) = std::fs::File::open(mapp) {
+        let _ = f.sync_all();
+    }
+}
+
+impl Overvakare {
+    fn namn(&self) -> String {
+        format!("robotprogram-aterstall-{}", self.komponent)
+    }
+
+    fn timer(&self) -> String {
+        format!("{}.timer", self.namn())
+    }
+
+    fn enhetsmapp(&self) -> PathBuf {
+        self.rot.join("etc/systemd/system")
+    }
+
+    fn filer(&self) -> [PathBuf; 2] {
+        [self.enhetsmapp().join(format!("{}.service", self.namn())), self.enhetsmapp().join(self.timer())]
+    }
+
+    fn systemctl(&self, arg: &[&str]) -> Result<(), String> {
+        if let Some(mapp) = self.logg.parent() {
+            let _ = std::fs::create_dir_all(mapp);
+        }
+        kor(Command::new(&self.systemctl).args(arg), &self.logg, LANGST)
+    }
+
+    /// Det `systemctl is-active` svarar ("active", "inactive", "failed", "activating" …).
+    fn lage(&self, enhet: &str) -> String {
+        Command::new(&self.systemctl).args(["is-active", enhet]).stdin(Stdio::null()).stderr(Stdio::null()).output().map(|u| String::from_utf8_lossy(&u.stdout).trim().to_string()).unwrap_or_default()
+    }
+
+    /// Startar klockan: om `tidsgrans` kör systemd `gammal --aterstall-om-obekraftad
+    /// tillstandsfil`. `Err` = övervakaren är inte igång, och då får ingenting bytas.
+    pub fn rusta(&self, gammal: &Path, tillstandsfil: &Path, tidsgrans: Duration) -> Result<(), String> {
+        let mapp = self.enhetsmapp();
+        std::fs::create_dir_all(&mapp).map_err(|e| format!("{} går inte att skapa: {e}", mapp.display()))?;
+        let [tjanst, timer] = self.filer();
+        skriv(
+            &tjanst,
+            &format!(
+                "# Skriven av robotens program inför en uppdatering av det. Tas bort när den nya\n# versionen bekräftat att den fungerar, eller när roboten gått tillbaka till den förra.\n\
+                 [Unit]\nDescription=Går tillbaka till robotens förra program om det nya inte bekräftats ({})\n\n\
+                 [Service]\nType=oneshot\nUser=root\nExecStart={} --aterstall-om-obekraftad {}\n",
+                self.komponent,
+                citera(&gammal.to_string_lossy()),
+                citera(&tillstandsfil.to_string_lossy())
+            ),
+        )?;
+        skriv(
+            &timer,
+            &format!(
+                "# Se {}.service. Påslagen (enable), så att klockan startar igen om roboten startas om.\n\
+                 [Unit]\nDescription=Tidsgränsen för robotens nya program ({})\n\n\
+                 [Timer]\nOnActiveSec={}\nAccuracySec=1\n\n\
+                 [Install]\nWantedBy=timers.target\n",
+                self.namn(),
+                self.komponent,
+                tidsgrans.as_secs().max(1)
+            ),
+        )?;
+        synka_mapp(&mapp);
+        self.systemctl(&["daemon-reload"])?;
+        self.systemctl(&["enable", "--now", &self.timer()])?;
+        let lage = self.lage(&self.timer());
+        if lage != "active" {
+            return Err(format!("klockan {} startade inte (systemd säger \"{lage}\")", self.timer()));
+        }
+        // Länken som `enable` lade i timers.target.wants ska också överleva ett strömavbrott.
+        synka_mapp(&mapp.join("timers.target.wants"));
+        synka_mapp(&mapp);
+        Ok(())
+    }
+
+    /// Stoppar klockan och tar bort enheterna. Gör ingenting om de inte finns.
+    pub fn avrusta(&self) {
+        let filer = self.filer();
+        if !filer.iter().any(|f| f.exists()) {
+            return;
+        }
+        // Bara klockan stoppas: tjänsten kan vara den som kör just nu (återgången).
+        let _ = self.systemctl(&["disable", "--now", &self.timer()]);
+        for f in &filer {
+            let _ = std::fs::remove_file(f);
+        }
+        synka_mapp(&self.enhetsmapp());
+        let _ = self.systemctl(&["daemon-reload"]);
+    }
+
+    /// Startar om robotens tjänst efter en återgång. Ett program som hänger lyder inte en
+    /// vanlig begäran om att sluta (systemd väntar då i 90 s), så det dödas först. En tjänst
+    /// som är stoppad med flit (lägesbytet på en robot med båda lägena) startas inte.
+    pub fn starta_om(&self, enhet: &str) -> Result<(), String> {
+        if self.lage(enhet) == "inactive" {
+            return Ok(());
+        }
+        // Efter en rad krascher kan systemd ha gett upp ("failed"): nollställ räknaren.
+        let _ = self.systemctl(&["reset-failed", enhet]);
+        let _ = self.systemctl(&["kill", "-s", "SIGKILL", enhet]);
+        self.systemctl(&["restart", "--no-block", enhet])
+    }
+}
+
+#[cfg(test)]
+mod tester {
+    use super::*;
+
+    #[test]
+    fn argumenten_i_enheten_skyddas() {
+        assert_eq!(citera("/usr/local/bin/robotd.gammal"), "\"/usr/local/bin/robotd.gammal\"");
+        assert_eq!(citera("/mapp med blank/100%/a\"b\\c$d"), "\"/mapp med blank/100%%/a\\\"b\\\\c$$d\"");
+    }
+}

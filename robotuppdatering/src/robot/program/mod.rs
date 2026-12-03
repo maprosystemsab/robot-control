@@ -1,0 +1,1183 @@
+//! Robotsidan av uppdateringen av robotens eget program (robotd): det robotd gör när
+//! föraren trycker "Sök ny version" och "Uppdatera robotens program" (Jonte 2026-12-03:
+//! hela roboten ska gå att uppdatera inifrån programmet, utan terminal).
+//!
+//! Roboten hämtar och kontrollerar allt själv, som för firmwaren: klienten skickar bara
+//! "sök" och "uppdatera till version X". Ordningen ([`Programuppdaterare`]):
+//!
+//! 1. Spärrarna (robotd säger vad som hindrar), och listan hämtas och kontrolleras på nytt.
+//! 2. Filen hämtas (källorna i tur och ordning, krypterad kopia om programmet har en nyckel).
+//! 3. Storlek och SHA-256 mot listan, ELF för robotens dator, inget provbygge.
+//! 4. Provstart: `<ny> --version` ska svara med exakt den utlovade versionen.
+//! 5. Den gamla programfilen sparas (`<program>.gammal`, hård länk), tillståndet skrivs och
+//!    övervakaren startas ([`overvakare`]).
+//! 6. Den nya filen byts in med `rename` (filen som kör skrivs aldrig i), läget blir
+//!    "väntar", och robotd avslutar sig så att systemd startar den nya versionen.
+//!
+//! **Bekräfta eller gå tillbaka.** Den nya versionen läser tillståndet vid start och skriver
+//! "klar" först när den varit frisk en stund: huvudloopen går (lägesbilder kommer),
+//! styrporten tar emot anslutningar och styrkortet svarar (om det svarade före bytet).
+//! Återgången beror inte på den nya versionen: övervakaren är en systemd-klocka som kör den
+//! GAMLA programfilen med `--aterstall-om-obekraftad` ([`aterstall_om_obekraftad`]). Saknas
+//! bekräftelsen när tiden gått ut byter den tillbaka och startar om tjänsten. Det täcker en
+//! ny version som kraschar direkt, som hänger utan att krascha, och en omstart av roboten
+//! under väntan (klockan är påslagen och börjar om).
+//!
+//! **Vem som avgör.** Bekräftelsen och återgången får aldrig båda vinna. Medan utfallet är
+//! öppet finns filen `program-<paket>.vantar` ("biljetten"). Den som vill avgöra byter namn
+//! på den (`rename`, som bara en kan lyckas med): till `.bekraftas` eller `.aterstalls`.
+//! Namnet står kvar tills arbetet är klart, så ett avbrott mitt i (strömmen) görs färdigt av
+//! den som kommer sedan, åt samma håll.
+//!
+//! **Filer.** Allt ligger i samma mapp som firmwarens (`/var/lib/robotuppdatering`) men med
+//! paketets namn i filnamnen, så att firmwarens tillstånd och den andra robotd på en robot
+//! med båda lägena inte berörs: `program-<paket>.json` (läget), biljetten, och
+//! `program-hamtat/<paket>/` (filen under en uppdatering). `program.log` är gemensam.
+
+mod overvakare;
+
+use std::collections::BTreeMap;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use serde::{Deserialize, Serialize};
+
+use super::{felfras, godkanda_nycklar, http, natfel, PAGARFIL, STANDARDMAPP};
+use crate::beskrivning::{self, Erbjudande, Fel, Manifest, MANIFESTFIL};
+use crate::firmware::Installerat;
+use crate::program::Version;
+use crate::protokoll::{ProgramLage, ProgramStatus};
+use overvakare::{synka_mapp, Overvakare};
+
+const STEG_ANTAL: u8 = 6;
+/// Så gammal får robotd:s senaste lägesbild vara när ett beslut tas.
+pub const BILD_FARSK: Duration = Duration::from_millis(if cfg!(test) { 1500 } else { 5000 });
+/// Så gammal får lägesbilden vara för att huvudloopen ska räknas som igång (bekräftelsen).
+const HALSA_FARSK: Duration = Duration::from_millis(if cfg!(test) { 400 } else { 2000 });
+/// Så ofta ser uppdateraren efter om den nya versionen är frisk.
+const VARV: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 250 });
+/// Så länge får den nya versionen på sig att bekräfta innan övervakaren går tillbaka.
+pub const TIDSGRANS: Duration = Duration::from_secs(180);
+/// Så länge ska den nya versionen ha varit frisk utan avbrott innan den bekräftar.
+pub const FRISK_TID: Duration = Duration::from_secs(20);
+/// Så ofta ses de fasta hindren över (för statusen).
+const FORUTSATTNINGAR_GALLER: Duration = Duration::from_secs(3);
+/// Så länge gäller ett prov av att det går att skriva bredvid programmet och i
+/// tillståndsmappen. Provet skriver en fil, och statusen frågas flera gånger i sekunden hela
+/// tiden robotd går: det ska inte nöta på robotens minneskort. Provet görs alltid om när en
+/// uppdatering börjar.
+const SKRIVPROV_GALLER: Duration = Duration::from_secs(600);
+
+const TEXT_INGEN_PLATTFORM: &str = "Det finns inga färdiga program för den här robotens dator. Robotens program uppdateras av Mapro.";
+const TEXT_INGEN_TJANST: &str = "Robotens program körs inte som en tjänst (systemd), så ingenting skulle starta den nya versionen. Kontakta Mapro.";
+const TEXT_KONTROLLERAR: &str = "Den nya versionen har startat. Roboten kontrollerar att den fungerar.";
+
+/// Robotens inställningar för uppdateringen av det egna programmet.
+#[derive(Debug, Clone)]
+pub struct Installning {
+    /// Mappen på servern (med `uppdatering.json`). Signaturen kontrolleras alltid.
+    pub kalla: String,
+    /// Där tillståndet ligger (samma mapp som firmwarens).
+    pub mapp: PathBuf,
+    /// Filsystemets rot ("/"); annat bara i prov.
+    pub rot: PathBuf,
+    /// Programmets paket i listan (`sentinant-robotd` eller `robotd-lite`).
+    pub komponent: String,
+    /// Versionen som kör (det `--version` svarar).
+    pub version: String,
+    /// Robotens plattform i listan. `None` = det finns inga färdiga program för den.
+    pub plattform: Option<String>,
+    /// Programfilen som ska bytas: den som kör, läst ur `/proc/self/exe` vid start. Den
+    /// ligger på olika ställen på olika robotar, så den står aldrig fast i koden.
+    pub malfil: Option<PathBuf>,
+    /// Filen som visar vilket program som kör just nu (`/proc/self/exe`; annat bara i prov).
+    pub korande: PathBuf,
+    /// Nyckeln som programfilerna är krypterade med där de ligger öppet. Med en nyckel
+    /// hämtas alltid `<fil>.krypt`, från alla källor.
+    pub nyckel: Option<[u8; 32]>,
+    /// Adressen robotd:s server lyssnar på: den nya versionen ska ta emot anslutningar där
+    /// innan den bekräftas. `None` = kontrolleras inte.
+    pub styrport: Option<String>,
+    /// systemd-enheten som robotd kör som. `None` = läses ur `/proc/self/cgroup`.
+    pub enhet: Option<String>,
+    /// `systemctl` (annat bara i prov).
+    pub systemctl: PathBuf,
+    pub tidsgrans: Duration,
+    pub frisk_tid: Duration,
+}
+
+impl Installning {
+    /// Det som gäller på en riktig robot, för paketet `komponent` med versionen `version`.
+    pub fn ny(komponent: &str, version: &str) -> Installning {
+        Installning {
+            kalla: beskrivning::STANDARDKALLA.into(),
+            mapp: STANDARDMAPP.into(),
+            rot: "/".into(),
+            komponent: komponent.into(),
+            version: version.into(),
+            plattform: crate::program::plattform().map(str::to_string),
+            malfil: std::env::current_exe().ok().map(|p| std::fs::canonicalize(&p).unwrap_or(p)),
+            korande: "/proc/self/exe".into(),
+            nyckel: None,
+            styrport: None,
+            enhet: None,
+            systemctl: "systemctl".into(),
+            tidsgrans: TIDSGRANS,
+            frisk_tid: FRISK_TID,
+        }
+    }
+}
+
+/// Det robotd vet om roboten just nu. Skickas in från huvudloopen varje statusvarv; att den
+/// kommer är också tecknet på att huvudloopen går.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct Bild {
+    /// Det som hindrar en uppdatering just nu, i klartext.
+    pub sparrar: Vec<String>,
+    /// Styrkortet svarar.
+    pub kort_svarar: bool,
+    /// Styrkortets firmwareversion ("31.3"), för krav i listan. `None` = okänd.
+    pub kortversion: Option<String>,
+}
+
+/// Det som står i tillståndsfilen.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+struct Sparat {
+    #[serde(default)]
+    lage: ProgramLage,
+    #[serde(default)]
+    listans_datum: String,
+    /// Det senaste bytet. Står kvar efteråt: övervakaren och städningen läser sina uppgifter här.
+    #[serde(default)]
+    byte: Option<Byte>,
+    /// En version som roboten gått tillbaka från.
+    #[serde(default)]
+    avvisad: Option<String>,
+}
+
+/// Allt som behövs för att bekräfta eller gå tillbaka, också för den gamla programfilen som
+/// övervakaren kör utan några inställningar.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct Byte {
+    version: String,
+    fran: String,
+    mal: PathBuf,
+    gammal: PathBuf,
+    ny_sha256: String,
+    gammal_sha256: String,
+    /// Styrkortet svarade före bytet (då ska det svara efteråt också).
+    kort_svarade: bool,
+    tidsgrans_s: u64,
+    komponent: String,
+    enhet: String,
+    systemctl: PathBuf,
+    rot: PathBuf,
+    mapp: PathBuf,
+}
+
+impl Byte {
+    fn overvakare(&self) -> Overvakare {
+        Overvakare { systemctl: self.systemctl.clone(), rot: self.rot.clone(), komponent: self.komponent.clone(), logg: self.mapp.join("program.log") }
+    }
+}
+
+/// Filerna som säger vem som avgör utfallet (se modulens beskrivning).
+struct Biljett {
+    vantar: PathBuf,
+    bekraftas: PathBuf,
+    aterstalls: PathBuf,
+}
+
+impl Biljett {
+    fn vid(fil: &Path) -> Biljett {
+        Biljett { vantar: fil.with_extension("vantar"), bekraftas: fil.with_extension("bekraftas"), aterstalls: fil.with_extension("aterstalls") }
+    }
+}
+
+/// Tillståndsfilen för paketet `komponent`.
+pub fn tillstandsfil(mapp: &Path, komponent: &str) -> PathBuf {
+    mapp.join(format!("program-{komponent}.json"))
+}
+
+fn ladda(fil: &Path) -> Sparat {
+    std::fs::read(fil).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+}
+
+/// Skriver tillståndet i ett steg (ny fil, sedan `rename`) och ser till att det ligger på disken.
+fn spara(fil: &Path, s: &Sparat) {
+    let Some(mapp) = fil.parent() else { return };
+    let _ = std::fs::create_dir_all(mapp);
+    let tmp = fil.with_extension("json.ny");
+    let skrivet = serde_json::to_vec_pretty(s).map_err(|e| e.to_string()).and_then(|b| {
+        let mut f = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
+        f.write_all(&b).and_then(|_| f.sync_all()).map_err(|e| e.to_string())
+    });
+    if skrivet.is_ok() && std::fs::rename(&tmp, fil).is_ok() {
+        synka_mapp(mapp);
+    }
+}
+
+/// En rad i `program.log` (och på stderr, som hamnar i journalen).
+fn logga(mapp: &Path, text: &str) {
+    eprintln!("robotprogram: {text}");
+    let _ = std::fs::create_dir_all(mapp);
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(mapp.join("program.log")) {
+        let _ = writeln!(f, "{} {text}", chrono::Utc::now().format("%Y-%m-%d %H:%M:%S"));
+    }
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// Filens SHA-256 som hex, `None` om den inte går att läsa.
+fn sha256_hex(fil: &Path) -> Option<String> {
+    let mut f = std::fs::File::open(fil).ok()?;
+    let mut summa = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut bit = vec![0u8; 64 * 1024];
+    loop {
+        let n = f.read(&mut bit).ok()?;
+        if n == 0 {
+            break;
+        }
+        summa.update(&bit[..n]);
+    }
+    Some(hex(summa.finish().as_ref()))
+}
+
+fn bredvid(fil: &Path, andelse: &str) -> PathBuf {
+    PathBuf::from(format!("{}.{andelse}", fil.display()))
+}
+
+fn pagarfil(rot: &Path, pa: bool) {
+    let fil = rot.join(PAGARFIL);
+    if pa {
+        if let Some(mapp) = fil.parent() {
+            let _ = std::fs::create_dir_all(mapp);
+        }
+        let _ = std::fs::write(&fil, b"");
+    } else {
+        let _ = std::fs::remove_file(&fil);
+    }
+}
+
+// `is_multiple_of` finns inte i de äldre Rust-versionerna på robotarna.
+#[allow(unknown_lints, clippy::manual_is_multiple_of)]
+fn tidstext(s: u64) -> String {
+    if s >= 120 && s % 60 == 0 {
+        format!("{} minuter", s / 60)
+    } else {
+        format!("{s} sekunder")
+    }
+}
+
+/// systemd-enheten som det här programmet kör som, läst ur `/proc/self/cgroup` under `rot`
+/// (t.ex. `0::/system.slice/robotd.service`). `None` = startat för hand.
+pub fn systemd_enhet(rot: &Path) -> Option<String> {
+    let text = std::fs::read_to_string(rot.join("proc/self/cgroup")).ok()?;
+    text.lines().filter_map(|rad| rad.rsplit('/').next()).map(str::trim).find(|namn| namn.ends_with(".service") && namn.len() > ".service".len()).map(str::to_string)
+}
+
+/// Startar `fil --version` och ger det den skriver (högst `langst`).
+fn fraga_version(fil: &Path, langst: Duration) -> Result<String, String> {
+    // "Text file busy" (26): filen är nyss skriven, och en annan tråd som just startar ett annat
+    // program kan under ett ögonblick ha ärvt den öppna filen. Det går över av sig självt.
+    let mut forsok = 0;
+    let mut barn = loop {
+        match Command::new(fil).arg("--version").stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn() {
+            Ok(barn) => break barn,
+            Err(e) if e.raw_os_error() == Some(26) && forsok < 20 => {
+                forsok += 1;
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => return Err(e.to_string()),
+        }
+    };
+    let start = Instant::now();
+    loop {
+        match barn.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if start.elapsed() > langst => {
+                let _ = barn.kill();
+                let _ = barn.wait();
+                return Err("den svarade inte".into());
+            }
+            Ok(None) => std::thread::sleep(Duration::from_millis(30)),
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    let mut ut = String::new();
+    if let Some(mut o) = barn.stdout.take() {
+        let _ = o.read_to_string(&mut ut);
+    }
+    let ut = ut.trim().to_string();
+    if ut.is_empty() {
+        return Err("den uppgav ingen version".into());
+    }
+    Ok(ut)
+}
+
+/// Lägger tillbaka den gamla programfilen på programmets plats. `Ok(false)` = den låg redan där.
+fn ga_tillbaka(b: &Byte) -> Result<bool, String> {
+    if sha256_hex(&b.mal).as_deref() == Some(b.gammal_sha256.as_str()) {
+        return Ok(false);
+    }
+    if sha256_hex(&b.gammal).as_deref() != Some(b.gammal_sha256.as_str()) {
+        return Err(format!("den sparade förra versionen {} finns inte kvar eller är skadad", b.gammal.display()));
+    }
+    // Aldrig skriva i filen på plats: en ny länk till den gamla filen, och sedan `rename`,
+    // som byter i ett enda steg. Den gamla ligger kvar som .gammal.
+    let tmp = bredvid(&b.mal, &format!("tillbaka-{}", std::process::id()));
+    let _ = std::fs::remove_file(&tmp);
+    if std::fs::hard_link(&b.gammal, &tmp).is_err() {
+        std::fs::copy(&b.gammal, &tmp).map_err(|e| format!("{} går inte att kopiera: {e}", b.gammal.display()))?;
+        if let Ok(f) = std::fs::File::open(&tmp) {
+            let _ = f.sync_all();
+        }
+    }
+    std::fs::rename(&tmp, &b.mal).map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("{} går inte att byta: {e}", b.mal.display())
+    })?;
+    if let Some(mapp) = b.mal.parent() {
+        synka_mapp(mapp);
+    }
+    Ok(true)
+}
+
+/// Gör klart en återgång som är bestämd (biljetten heter `.aterstalls`): lägger tillbaka
+/// den gamla programfilen och skriver utfallet. Går att göra om hur många gånger som helst.
+fn slutfor_atergang(fil: &Path) -> Option<Byte> {
+    let b = Biljett::vid(fil);
+    let mut s = ladda(fil);
+    let Some(byte) = s.byte.clone() else {
+        let _ = std::fs::remove_file(&b.aterstalls);
+        return None;
+    };
+    // Hann den nya filen någonsin läggas på plats? Läget blir "väntar" först efter bytet, och
+    // om strömmen bröts just där ligger den nya filen ändå på plats.
+    let ny_pa_plats = sha256_hex(&byte.mal).as_deref() == Some(byte.ny_sha256.as_str());
+    let bytt = ny_pa_plats || s.lage.vantar() || matches!(s.lage, ProgramLage::GickTillbaka { .. });
+    s.lage = match ga_tillbaka(&byte) {
+        Ok(_) if bytt => {
+            s.avvisad = Some(byte.version.clone());
+            ProgramLage::GickTillbaka {
+                version: byte.version.clone(),
+                fran: byte.fran.clone(),
+                text: format!("Den nya versionen ({}) bekräftade inte inom {} att den fungerar. Roboten kör den förra versionen ({}) igen.", byte.version, tidstext(byte.tidsgrans_s), byte.fran),
+            }
+        }
+        Ok(_) => ProgramLage::Misslyckad { version: byte.version.clone(), text: "Roboten startade om innan den nya versionen hann läggas på plats. Ingenting har ändrats på roboten.".into() },
+        Err(t) => ProgramLage::Misslyckad {
+            version: byte.version.clone(),
+            text: format!("Den nya versionen ({}) bekräftade inte att den fungerar, och den förra gick inte att lägga tillbaka ({t}). Roboten har kvar den nya versionen. Kontakta Mapro.", byte.version),
+        },
+    };
+    logga(&byte.mapp, &format!("{}: återgången avgjord: {:?}", byte.komponent, s.lage));
+    spara(fil, &s);
+    let _ = std::fs::remove_file(bredvid(&byte.mal, "ny"));
+    let _ = std::fs::remove_file(&b.aterstalls);
+    synka_mapp(&byte.mapp);
+    pagarfil(&byte.rot, false);
+    Some(byte)
+}
+
+/// Gör klart en bekräftelse som är bestämd (biljetten heter `.bekraftas`).
+fn slutfor_bekraftelse(fil: &Path) -> Option<Byte> {
+    let b = Biljett::vid(fil);
+    let mut s = ladda(fil);
+    let byte = s.byte.clone();
+    if let Some(byte) = &byte {
+        s.lage = ProgramLage::Klar { version: byte.version.clone(), fran: byte.fran.clone() };
+        s.avvisad = None;
+        logga(&byte.mapp, &format!("{}: version {} är bekräftad (förut {}).", byte.komponent, byte.version, byte.fran));
+        spara(fil, &s);
+        pagarfil(&byte.rot, false);
+    }
+    let _ = std::fs::remove_file(&b.bekraftas);
+    byte
+}
+
+/// Det övervakaren kör när tiden gått ut (`robotd --aterstall-om-obekraftad TILLSTÅNDSFIL`,
+/// ur den GAMLA programfilen): har den nya versionen inte bekräftat läggs den gamla tillbaka
+/// och tjänsten startas om. Är utfallet redan avgjort städas bara klockan bort. Ger `true`
+/// om roboten gick tillbaka.
+pub fn aterstall_om_obekraftad(fil: &Path) -> bool {
+    let b = Biljett::vid(fil);
+    let overvakare = ladda(fil).byte.map(|byte| byte.overvakare());
+    if b.bekraftas.exists() {
+        // Den nya versionen hann bestämma att den är frisk: gör klart det åt den.
+        slutfor_bekraftelse(fil);
+    } else {
+        if b.vantar.exists() {
+            // Bara en kan lyckas: den nya versionens bekräftelse byter namn på samma fil.
+            let _ = std::fs::rename(&b.vantar, &b.aterstalls);
+        }
+        if b.aterstalls.exists() {
+            if let Some(byte) = slutfor_atergang(fil) {
+                let o = byte.overvakare();
+                if let Err(t) = o.starta_om(&byte.enhet) {
+                    logga(&byte.mapp, &format!("{}: tjänsten {} gick inte att starta om: {t}", byte.komponent, byte.enhet));
+                }
+                o.avrusta();
+                return true;
+            }
+        }
+    }
+    // Redan avgjort (bekräftat, eller återställt av någon annan): klockan behövs inte längre.
+    if let Some(o) = overvakare {
+        o.avrusta();
+    }
+    false
+}
+
+struct Inre {
+    sparat: Sparat,
+    bild: Bild,
+    bild_nar: Option<Instant>,
+    /// Det senaste erbjudandet (efter en sökning).
+    erbjudande: Option<Erbjudande<Version>>,
+    /// Antal order (sök, uppdatera) som trådens arbete är klart med.
+    klara: u64,
+    /// Sedan när den nya versionen varit frisk utan avbrott.
+    frisk_sedan: Option<Instant>,
+    /// Senaste provet av styrporten.
+    port: Option<(Instant, bool)>,
+}
+
+enum Order {
+    Sok,
+    Uppdatera(String),
+}
+
+struct Delat {
+    inre: Mutex<Inre>,
+    inst: Installning,
+    fil: PathBuf,
+    /// Det här är den nya versionen, och den har inte bekräftat än.
+    vantar_som_ny: AtomicBool,
+    /// robotd ska avsluta sig (den nya versionen ligger på plats, eller så har roboten gått tillbaka).
+    avsluta: AtomicBool,
+    /// Uppdateraren finns inte längre (robotd håller på att avslutas): en uppdatering som
+    /// pågår i tråden går inte vidare till nästa steg och skriver ingenting mer.
+    slut: AtomicBool,
+    forutsattningar: Mutex<Option<(Instant, Vec<String>)>>,
+    skrivprov: Mutex<Option<(Instant, Vec<String>)>>,
+}
+
+/// Uppdateringen av robotens eget program. Skapas en gång av robotd.
+pub struct Programuppdaterare {
+    delat: Arc<Delat>,
+    tx: mpsc::Sender<Order>,
+}
+
+/// Hur trådens del av en uppdatering slutade.
+enum Slut {
+    /// Den nya filen ligger på plats och robotd ska avsluta sig.
+    Bytt,
+    /// Bara i prov: "strömmen bröts" på ett bestämt ställe.
+    #[cfg_attr(not(test), allow(dead_code))]
+    Dog,
+}
+
+fn orort(text: String) -> String {
+    if text.contains("Ingenting har ändrats") {
+        text
+    } else {
+        format!("{text} Ingenting har ändrats på roboten.")
+    }
+}
+
+impl Delat {
+    fn steg(&self, version: Version, steg: u8, text: &str, procent: Option<u8>, pa_disk: bool) {
+        let mut i = self.inre.lock().unwrap();
+        i.sparat.lage = ProgramLage::Pagar { version: version.to_string(), steg, steg_antal: STEG_ANTAL, text: text.to_string(), procent };
+        if pa_disk && !self.slut.load(Ordering::SeqCst) {
+            spara(&self.fil, &i.sparat);
+        }
+    }
+
+    /// Den senaste lägesbilden om den är färsk.
+    fn bild(&self) -> Option<Bild> {
+        let i = self.inre.lock().unwrap();
+        i.bild_nar.filter(|n| n.elapsed() <= BILD_FARSK).map(|_| i.bild.clone())
+    }
+
+    fn har(&self) -> Version {
+        Version::tolka(&self.inst.version).unwrap_or(Version::NOLL)
+    }
+
+    fn systemctl_finns(&self) -> bool {
+        let p = &self.inst.systemctl;
+        if p.components().count() > 1 {
+            p.is_file()
+        } else {
+            super::flash::finns_i_path(&p.to_string_lossy())
+        }
+    }
+
+    /// Det som hindrar en uppdatering oavsett hur roboten står: fel sorts dator, ingen tjänst
+    /// som startar om programmet, eller att det inte går att skriva där det behövs.
+    fn fasta_hinder(&self) -> Vec<String> {
+        self.fasta_hinder_med(false)
+    }
+
+    /// Som [`Self::fasta_hinder`]; med `prova_nu` görs skrivprovet om oavsett hur färskt det är.
+    fn fasta_hinder_med(&self, prova_nu: bool) -> Vec<String> {
+        let mut f = self.forutsattningar.lock().unwrap();
+        if let (false, Some((nar, h))) = (prova_nu, &*f) {
+            if nar.elapsed() < FORUTSATTNINGAR_GALLER {
+                return h.clone();
+            }
+        }
+        let mut h = Vec::new();
+        if self.inst.plattform.is_none() {
+            h.push(TEXT_INGEN_PLATTFORM.to_string());
+        }
+        if self.inst.enhet.is_none() {
+            h.push(TEXT_INGEN_TJANST.to_string());
+        } else if !self.systemctl_finns() {
+            h.push("systemctl finns inte på roboten, så den nya versionen går inte att övervaka. Kontakta Mapro.".into());
+        }
+        let malmapp = match self.inst.malfil.as_deref().and_then(|m| m.parent().map(|p| (m, p))) {
+            None => {
+                h.push("Roboten kan inte avgöra var dess eget program ligger. Kontakta Mapro.".into());
+                None
+            }
+            Some((mal, _)) if !mal.is_file() => {
+                h.push(format!("Robotens program {} finns inte där det startades. Kontakta Mapro.", mal.display()));
+                None
+            }
+            Some((_, mapp)) => Some(mapp),
+        };
+        // Går det att skriva där det behövs? Provet skriver en fil, så det görs sällan.
+        let mut s = self.skrivprov.lock().unwrap();
+        let skriv = match &*s {
+            Some((nar, hinder)) if !prova_nu && nar.elapsed() < SKRIVPROV_GALLER => hinder.clone(),
+            _ => {
+                let skrivbar = |mapp: &Path| {
+                    let prov = mapp.join(format!(".robotprogram-skrivprov-{}", std::process::id()));
+                    let gick = std::fs::create_dir_all(mapp).and_then(|()| std::fs::write(&prov, b"")).is_ok();
+                    let _ = std::fs::remove_file(&prov);
+                    gick
+                };
+                let mut hinder = Vec::new();
+                if malmapp.is_some_and(|m| !skrivbar(m)) {
+                    hinder.push(format!("Robotens program får inte skriva i {} (det ska köra som root). Kontakta Mapro.", malmapp.unwrap_or(Path::new("")).display()));
+                }
+                if !skrivbar(&self.inst.mapp) {
+                    hinder.push(format!("Robotens program får inte skriva i {}. Kontakta Mapro.", self.inst.mapp.display()));
+                }
+                *s = Some((Instant::now(), hinder.clone()));
+                hinder
+            }
+        };
+        h.extend(skriv);
+        *f = Some((Instant::now(), h.clone()));
+        h
+    }
+
+    /// Allt som hindrar just nu.
+    fn alla_hinder(&self) -> Vec<String> {
+        let Some(bild) = self.bild() else { return vec!["Roboten har inget färskt besked om sitt läge. Försök igen om en stund.".into()] };
+        let mut hinder = bild.sparrar;
+        hinder.extend(self.fasta_hinder());
+        hinder
+    }
+
+    /// Hämtar listan, kontrollerar signatur och färskhet (samma minne som firmwarens).
+    fn hamta_lista(&self) -> Result<(Manifest, String), Fel> {
+        let b = beskrivning::fran_nagon(&beskrivning::kallor(&self.inst.kalla), |kalla| {
+            let svar = http().get(&format!("{kalla}{MANIFESTFIL}")).call().map_err(natfel)?;
+            let mut b = Vec::new();
+            svar.into_reader().take(beskrivning::STORSTA_BESKRIVNING + 1).read_to_end(&mut b).map_err(|e| Fel::Nat(e.to_string()))?;
+            if b.len() as u64 > beskrivning::STORSTA_BESKRIVNING {
+                return Err(Fel::Kuvert);
+            }
+            Ok(b)
+        })?;
+        let manifest = beskrivning::oppna_kuvert(&b, &godkanda_nycklar())?;
+        let farskhet = beskrivning::granska_farskhet(&manifest, Some(&self.inst.mapp.join("sett.json")), chrono::Utc::now())?;
+        Ok((manifest, farskhet.skapad))
+    }
+
+    /// Kraven i listan mot det som finns på roboten. Utöver komponenterna i robotens register
+    /// kan ett krav gälla `firmware` (styrkortets version).
+    fn ouppfyllda_krav(&self, kraver: &BTreeMap<String, String>) -> Vec<String> {
+        let mut finns = super::installerat(&super::Installning { mapp: self.inst.mapp.clone(), rot: self.inst.rot.clone(), ..Default::default() });
+        let kort = self.bild().and_then(|b| b.kortversion);
+        finns.insert(crate::firmware::KOMPONENT.into(), kort.map_or(Installerat::Okand, Installerat::Version));
+        let mut ut = Vec::new();
+        for (komponent, lagst) in kraver {
+            let text = match finns.get(komponent) {
+                Some(Installerat::Saknas) => continue,
+                Some(Installerat::Version(v)) => match beskrivning::jamfor_versioner(v, lagst) {
+                    Some(std::cmp::Ordering::Less) => format!("{komponent} på roboten är version {v}, det nya programmet kräver minst {lagst}"),
+                    Some(_) => continue,
+                    None => format!("{komponent} har en version som inte går att jämföra ({v} mot {lagst})"),
+                },
+                Some(Installerat::Okand) => format!("det nya programmet kräver {komponent} minst {lagst}, och robotens version är inte känd"),
+                None => format!("det nya programmet kräver {komponent} minst {lagst}, som den här roboten inte känner till"),
+            };
+            ut.push(text);
+        }
+        ut
+    }
+
+    fn sok(&self) {
+        {
+            let mut i = self.inre.lock().unwrap();
+            if i.sparat.lage.pagar() || i.sparat.lage.vantar() {
+                return;
+            }
+            i.sparat.lage = ProgramLage::Soker;
+            i.erbjudande = None;
+        }
+        let (lage, erbjudande, datum) = self.sok_inre();
+        let mut i = self.inre.lock().unwrap();
+        i.erbjudande = erbjudande;
+        if let Some(d) = datum {
+            i.sparat.listans_datum = d;
+        }
+        i.sparat.lage = lage;
+        spara(&self.fil, &i.sparat);
+    }
+
+    fn sok_inre(&self) -> (ProgramLage, Option<Erbjudande<Version>>, Option<String>) {
+        let hinder = |text: String, datum| (ProgramLage::Hinder { text }, None, datum);
+        let Some(plattform) = self.inst.plattform.as_deref() else { return hinder(TEXT_INGEN_PLATTFORM.into(), None) };
+        let (manifest, datum) = match self.hamta_lista() {
+            Ok(m) => m,
+            Err(e) => return hinder(felfras(&e), None),
+        };
+        let datum = Some(datum);
+        let Some(paket) = manifest.paket.get(&self.inst.komponent) else { return (ProgramLage::Aktuell, None, datum) };
+        let Some(version) = Version::tolka(&paket.version) else { return hinder(felfras(&Fel::Manifest(format!("obegriplig version: {}", paket.version))), datum) };
+        // Aldrig bakåt. En version utan byggnummer räknas som äldre än allt i listan.
+        let har = self.har().att_jamfora();
+        if version <= har {
+            return (ProgramLage::Aktuell, None, datum);
+        }
+        if !paket.filer.contains_key(plattform) {
+            return hinder(format!("Version {version} av robotens program finns på servern, men den finns inte för den här robotens dator ({plattform}). Kontakta Mapro."), datum);
+        }
+        match manifest.nyare(&self.inst.komponent, plattform, har, Version::tolka) {
+            Err(e) => hinder(felfras(&e), datum),
+            Ok(None) => (ProgramLage::Aktuell, None, datum),
+            Ok(Some(e)) => {
+                let krav = self.ouppfyllda_krav(&e.kraver);
+                if krav.is_empty() {
+                    (ProgramLage::NyFinns { version: e.version.to_string(), nyheter: e.nyheter.clone() }, Some(e), datum)
+                } else {
+                    hinder(format!("Version {} av robotens program finns, men roboten måste först uppdateras av Mapro: {}.", e.version, krav.join("; ")), datum)
+                }
+            }
+        }
+    }
+
+    /// Hämtar `adress` till `mal`, högst `storlek` byte.
+    fn hamta_fil(&self, adress: &str, mal: &Path, storlek: u64, version: Version) -> Result<(), Fel> {
+        let svar = http().get(adress).call().map_err(natfel)?;
+        let mut las = svar.into_reader();
+        let mut fil = std::fs::File::create(mal).map_err(|e| Fel::Fil(e.to_string()))?;
+        let mut bit = vec![0u8; 64 * 1024];
+        let (mut summa, mut visat) = (0u64, 101u8);
+        loop {
+            let n = las.read(&mut bit).map_err(|e| Fel::Nat(e.to_string()))?;
+            if n == 0 {
+                break;
+            }
+            summa += n as u64;
+            if summa > storlek {
+                return Err(Fel::Storlek);
+            }
+            fil.write_all(&bit[..n]).map_err(|e| Fel::Fil(e.to_string()))?;
+            let procent = (summa * 100 / storlek.max(1)) as u8;
+            if procent != visat {
+                visat = procent;
+                self.steg(version, 2, "Hämtar den nya versionen från servern", Some(procent), false);
+            }
+        }
+        fil.sync_all().map_err(|e| Fel::Fil(e.to_string()))
+    }
+
+    /// Hämtar programfilen i erbjudandet från `kalla` till `mal`. Har programmet en nyckel
+    /// hämtas den krypterade kopian (`<fil>.krypt`) och öppnas; filen kontrolleras sedan mot
+    /// listan som vanligt.
+    fn hamta_program(&self, kalla: &str, e: &Erbjudande<Version>, mal: &Path) -> Result<(), Fel> {
+        let Some(nyckel) = self.inst.nyckel else {
+            return self.hamta_fil(&format!("{kalla}{}", e.fil), mal, e.storlek, e.version);
+        };
+        let krypterad = bredvid(mal, beskrivning::KRYPTERAD.trim_start_matches('.'));
+        let resultat = self.hamta_fil(&format!("{kalla}{}{}", e.fil, beskrivning::KRYPTERAD), &krypterad, e.storlek + beskrivning::KRYPT_TILLAGG, e.version).and_then(|()| {
+            let data = std::fs::read(&krypterad).map_err(|e| Fel::Fil(e.to_string()))?;
+            let klar = beskrivning::dekryptera(&nyckel, &data)?;
+            let mut fil = std::fs::File::create(mal).map_err(|e| Fel::Fil(e.to_string()))?;
+            fil.write_all(&klar).and_then(|()| fil.sync_all()).map_err(|e| Fel::Fil(e.to_string()))
+        });
+        let _ = std::fs::remove_file(&krypterad);
+        resultat
+    }
+
+    /// Steg 2–4: hämtar filen och kontrollerar den, utan att röra något på roboten.
+    fn hamta_och_kontrollera(&self, e: &Erbjudande<Version>, plattform: &str, fil: &Path) -> Result<(), String> {
+        let version = e.version;
+        self.steg(version, 2, "Hämtar den nya versionen från servern", Some(0), true);
+        beskrivning::fran_nagon(&beskrivning::kallor(&self.inst.kalla), |kalla| self.hamta_program(kalla, e, fil)).map_err(|f| felfras(&f))?;
+        self.steg(version, 3, "Kontrollerar filen", None, true);
+        beskrivning::kontrollera_fil(fil, e.storlek, &e.sha256).map_err(|f| felfras(&f))?;
+        crate::program::kontrollera_elf(fil, plattform).map_err(|t| format!("Filen från servern går inte att använda: {t}."))?;
+        const PROVBYGGE: &str = "Filen från servern är ett provbygge (byggt med provnyckeln) och installeras inte.";
+        if !crate::PROVBYGGE && crate::program::ar_provbygge(fil).map_err(|e| format!("Den hämtade filen går inte att läsa: {e}."))? {
+            return Err(PROVBYGGE.into());
+        }
+        self.steg(version, 4, "Provstartar den nya versionen", None, true);
+        std::fs::set_permissions(fil, std::os::unix::fs::PermissionsExt::from_mode(0o755)).map_err(|e| format!("Den hämtade filen går inte att göra körbar: {e}."))?;
+        let svar = fraga_version(fil, Duration::from_secs(15)).map_err(|t| format!("Den nya versionen gick inte att starta på roboten ({t})."))?;
+        let mut ord = svar.split_whitespace();
+        let uppger = ord.next().unwrap_or_default();
+        if uppger != version.to_string() {
+            return Err(format!("Den nya versionen uppger version {uppger}, inte {version}."));
+        }
+        if !crate::PROVBYGGE && ord.any(|o| o == "PROVBYGGE") {
+            return Err(PROVBYGGE.into());
+        }
+        Ok(())
+    }
+
+    fn uppdatera(&self, onskad: &str) {
+        let Some(version) = Version::tolka(onskad) else { return };
+        {
+            let mut i = self.inre.lock().unwrap();
+            if i.sparat.lage.pagar() || i.sparat.lage.vantar() {
+                return;
+            }
+            i.sparat.lage = ProgramLage::Pagar { version: version.to_string(), steg: 1, steg_antal: STEG_ANTAL, text: "Kontrollerar att roboten står still och är redo".into(), procent: None };
+            spara(&self.fil, &i.sparat);
+        }
+        pagarfil(&self.inst.rot, true);
+        logga(&self.inst.mapp, &format!("{}: uppdateringen till {version} börjar (nu {}).", self.inst.komponent, self.inst.version));
+        match self.uppdatera_inre(version) {
+            Ok(Slut::Bytt) => logga(&self.inst.mapp, &format!("{}: version {version} ligger på plats. Programmet avslutas så att den startar.", self.inst.komponent)),
+            Ok(Slut::Dog) => {}
+            // Uppdateraren är borta: ingenting har bytts, och tillståndet tillhör den som startar härnäst.
+            Err(_) if self.slut.load(Ordering::SeqCst) => {}
+            Err(text) => {
+                logga(&self.inst.mapp, &format!("{}: uppdateringen till {version} blev inte av: {text}", self.inst.komponent));
+                let mut i = self.inre.lock().unwrap();
+                i.erbjudande = None;
+                i.sparat.lage = ProgramLage::Misslyckad { version: version.to_string(), text };
+                spara(&self.fil, &i.sparat);
+                pagarfil(&self.inst.rot, false);
+            }
+        }
+    }
+
+    fn uppdatera_inre(&self, version: Version) -> Result<Slut, String> {
+        let redo = |d: &Delat| -> Result<Bild, String> {
+            if d.slut.load(Ordering::SeqCst) {
+                return Err(orort("Robotens program avslutades under uppdateringen.".into()));
+            }
+            let hinder = d.alla_hinder();
+            if !hinder.is_empty() {
+                return Err(orort(format!("Roboten är inte redo: {}", hinder.join(" "))));
+            }
+            d.bild().ok_or_else(|| orort("Roboten har inget färskt besked om sitt läge.".into()))
+        };
+        let inst = &self.inst;
+
+        // 1. Spärrarna (med ett färskt prov av att det går att skriva där det behövs), och
+        //    listan en gång till (den kan ha bytts sedan sökningen).
+        self.fasta_hinder_med(true);
+        redo(self)?;
+        let plattform = inst.plattform.clone().ok_or_else(|| orort(TEXT_INGEN_PLATTFORM.into()))?;
+        let mal = inst.malfil.clone().ok_or_else(|| orort("Roboten kan inte avgöra var dess eget program ligger.".into()))?;
+        let enhet = inst.enhet.clone().ok_or_else(|| orort(TEXT_INGEN_TJANST.into()))?;
+        let (manifest, datum) = self.hamta_lista().map_err(|e| orort(felfras(&e)))?;
+        self.inre.lock().unwrap().sparat.listans_datum = datum;
+        let e = match manifest.nyare(&inst.komponent, &plattform, self.har().att_jamfora(), Version::tolka) {
+            Ok(Some(e)) if e.version == version => e,
+            Ok(Some(e)) => return Err(orort(format!("Servern erbjuder nu version {}, inte {version}. Sök igen.", e.version))),
+            Ok(None) => return Err(orort(format!("Servern erbjuder inte längre version {version} för den här roboten. Sök igen."))),
+            Err(f) => return Err(orort(felfras(&f))),
+        };
+        let krav = self.ouppfyllda_krav(&e.kraver);
+        if !krav.is_empty() {
+            return Err(orort(format!("Roboten måste först uppdateras av Mapro: {}.", krav.join("; "))));
+        }
+
+        // 2–4. Filen: hämtas, kontrolleras och provstartas i tillståndsmappen.
+        let hamtat = inst.mapp.join("program-hamtat").join(&inst.komponent);
+        let _ = std::fs::remove_dir_all(&hamtat);
+        std::fs::create_dir_all(&hamtat).map_err(|e| orort(format!("Mappen {} går inte att skapa: {e}.", hamtat.display())))?;
+        let fil = hamtat.join(&e.fil);
+        let stada = || {
+            let _ = std::fs::remove_dir_all(&hamtat);
+        };
+        if let Err(text) = self.hamta_och_kontrollera(&e, &plattform, &fil) {
+            stada();
+            return Err(orort(text));
+        }
+
+        // 5. Roboten ska fortfarande stå still. Sedan förbereds bytet så att det går att
+        //    ångra: den nya filen bredvid programmet, den gamla sparad, tillståndet på disken
+        //    och övervakaren igång. Först därefter rörs programmet.
+        let bild = redo(self).inspect_err(|_| stada())?;
+        self.steg(version, 5, "Sparar den förra versionen och startar övervakningen", None, true);
+        let (ny, gammal) = (bredvid(&mal, "ny"), bredvid(&mal, "gammal"));
+        let b = Biljett::vid(&self.fil);
+        let overvakare = Overvakare { systemctl: inst.systemctl.clone(), rot: inst.rot.clone(), komponent: inst.komponent.clone(), logg: inst.mapp.join("program.log") };
+        let angra = |d: &Delat, text: String| -> String {
+            overvakare.avrusta();
+            for f in [&b.vantar, &ny, &gammal] {
+                let _ = std::fs::remove_file(f);
+            }
+            let _ = std::fs::remove_dir_all(&hamtat);
+            synka_mapp(&d.inst.mapp);
+            orort(text)
+        };
+        let forbered = || -> Result<Byte, String> {
+            let _ = std::fs::remove_file(&ny);
+            std::fs::copy(&fil, &ny).map_err(|e| format!("Den nya versionen gick inte att lägga bredvid programmet ({e})."))?;
+            std::fs::set_permissions(&ny, std::os::unix::fs::PermissionsExt::from_mode(0o755)).map_err(|e| format!("Den nya versionen gick inte att göra körbar ({e})."))?;
+            std::fs::File::open(&ny).and_then(|f| f.sync_all()).map_err(|e| format!("Den nya versionen gick inte att spara ({e})."))?;
+            beskrivning::kontrollera_fil(&ny, e.storlek, &e.sha256).map_err(|f| felfras(&f))?;
+            // Den gamla: en hård länk, så att samma fil finns kvar under ett annat namn när
+            // den nya byts in. (På ett filsystem utan länkar: en kopia.)
+            let _ = std::fs::remove_file(&gammal);
+            if std::fs::hard_link(&mal, &gammal).is_err() {
+                std::fs::copy(&mal, &gammal).map_err(|e| format!("Den förra versionen gick inte att spara ({e})."))?;
+                std::fs::File::open(&gammal).and_then(|f| f.sync_all()).map_err(|e| format!("Den förra versionen gick inte att spara ({e})."))?;
+            }
+            let gammal_sha256 = sha256_hex(&gammal).ok_or("Den sparade förra versionen går inte att läsa.")?;
+            if sha256_hex(&mal).as_deref() != Some(gammal_sha256.as_str()) {
+                return Err("Den sparade förra versionen är inte lik programmet på plats.".into());
+            }
+            Ok(Byte {
+                version: version.to_string(),
+                fran: inst.version.clone(),
+                mal: mal.clone(),
+                gammal: gammal.clone(),
+                ny_sha256: hex(&e.sha256),
+                gammal_sha256,
+                kort_svarade: bild.kort_svarar,
+                tidsgrans_s: inst.tidsgrans.as_secs().max(1),
+                komponent: inst.komponent.clone(),
+                enhet: enhet.clone(),
+                systemctl: inst.systemctl.clone(),
+                rot: inst.rot.clone(),
+                mapp: inst.mapp.clone(),
+            })
+        };
+        let byte = forbered().map_err(|t| angra(self, t))?;
+        {
+            let mut i = self.inre.lock().unwrap();
+            i.sparat.byte = Some(byte);
+            spara(&self.fil, &i.sparat);
+        }
+        if let Err(e) = std::fs::File::create(&b.vantar).and_then(|f| f.sync_all()) {
+            return Err(angra(self, format!("Tillståndet gick inte att spara ({e}).")));
+        }
+        synka_mapp(&inst.mapp);
+        if let Some(mapp) = mal.parent() {
+            synka_mapp(mapp);
+        }
+        if let Err(t) = overvakare.rusta(&gammal, &self.fil, inst.tidsgrans) {
+            return Err(angra(self, format!("Det gick inte att starta övervakningen som ska gå tillbaka till den förra versionen om den nya inte fungerar ({t}).")));
+        }
+
+        // 6. Sista kontrollen, och bytet. Härifrån avgör bekräftelsen eller övervakaren.
+        redo(self).map_err(|t| angra(self, t))?;
+        #[cfg(test)]
+        if inst.mapp.join("prov-do-fore-bytet").exists() {
+            // Bara i proven: "strömmen bröts" just här. Ingenting städas och ingenting sparas mer.
+            let _ = std::fs::write(inst.mapp.join("prov-dog"), b"");
+            return Ok(Slut::Dog);
+        }
+        self.steg(version, 6, "Byter program och startar om roboten", None, true);
+        if let Err(e) = std::fs::rename(&ny, &mal) {
+            return Err(angra(self, format!("Programmet gick inte att byta ({e}).")));
+        }
+        if let Some(mapp) = mal.parent() {
+            synka_mapp(mapp);
+        }
+        #[cfg(test)]
+        if inst.mapp.join("prov-do-efter-bytet").exists() {
+            // Bara i proven: "strömmen bröts" just här. Ingenting städas och ingenting sparas mer.
+            let _ = std::fs::write(inst.mapp.join("prov-dog"), b"");
+            return Ok(Slut::Dog);
+        }
+        {
+            let mut i = self.inre.lock().unwrap();
+            i.erbjudande = None;
+            i.sparat.lage = ProgramLage::Vantar { version: version.to_string(), fran: inst.version.clone(), text: "Den nya versionen ligger på plats. Roboten startar om sitt program.".into() };
+            spara(&self.fil, &i.sparat);
+        }
+        stada();
+        self.avsluta.store(true, Ordering::SeqCst);
+        Ok(Slut::Bytt)
+    }
+
+    /// Tar styrporten emot anslutningar? Provas högst en gång i sekunden.
+    fn porten_svarar(&self) -> bool {
+        let Some(adress) = self.inst.styrport.as_deref() else { return true };
+        if let Some((nar, svar)) = self.inre.lock().unwrap().port {
+            if nar.elapsed() < Duration::from_secs(1).min(self.inst.frisk_tid / 3) {
+                return svar;
+            }
+        }
+        use std::net::ToSocketAddrs;
+        let svar = adress.to_socket_addrs().ok().and_then(|mut a| a.next()).is_some_and(|mut a| {
+            // Lyssnar servern på alla adresser nås den på den egna datorn.
+            if a.ip().is_unspecified() {
+                a.set_ip(std::net::Ipv4Addr::LOCALHOST.into());
+            }
+            std::net::TcpStream::connect_timeout(&a, Duration::from_millis(500)).is_ok()
+        });
+        self.inre.lock().unwrap().port = Some((Instant::now(), svar));
+        svar
+    }
+
+    /// Körs ofta medan den nya versionen väntar på att bekräftas: har den varit frisk länge
+    /// nog skriver den "klar". Har övervakaren redan tagit över gör den ingenting mer.
+    fn bevaka(&self) {
+        if !self.vantar_som_ny.load(Ordering::SeqCst) {
+            return;
+        }
+        let b = Biljett::vid(&self.fil);
+        if !b.vantar.exists() {
+            // Övervakaren har bestämt att gå tillbaka. Det här programmet ska inte köra vidare.
+            self.vantar_som_ny.store(false, Ordering::SeqCst);
+            self.inre.lock().unwrap().sparat = ladda(&self.fil);
+            self.avsluta.store(true, Ordering::SeqCst);
+            return;
+        }
+        // Lägesbytet (robotar med båda lägena) ska vara spärrat under väntan; /run töms vid omstart.
+        if !self.inst.rot.join(PAGARFIL).exists() {
+            pagarfil(&self.inst.rot, true);
+        }
+        let (huvudloopen, kortet) = {
+            let i = self.inre.lock().unwrap();
+            let kravs = i.sparat.byte.as_ref().is_some_and(|b| b.kort_svarade);
+            (i.bild_nar.is_some_and(|n| n.elapsed() <= HALSA_FARSK), !kravs || i.bild.kort_svarar)
+        };
+        let frisk = huvudloopen && kortet && self.porten_svarar();
+        {
+            let mut i = self.inre.lock().unwrap();
+            if !frisk {
+                i.frisk_sedan = None;
+                return;
+            }
+            if i.frisk_sedan.get_or_insert_with(Instant::now).elapsed() < self.inst.frisk_tid {
+                return;
+            }
+        }
+        // Bara en kan lyckas: övervakaren byter namn på samma fil när den går tillbaka.
+        if std::fs::rename(&b.vantar, &b.bekraftas).is_err() {
+            return;
+        }
+        synka_mapp(&self.inst.mapp);
+        if let Some(byte) = slutfor_bekraftelse(&self.fil) {
+            byte.overvakare().avrusta();
+        }
+        let _ = std::fs::remove_dir_all(self.inst.mapp.join("program-hamtat").join(&self.inst.komponent));
+        // Sist det som syns utåt: när statusen säger "klar" är allt städat.
+        self.inre.lock().unwrap().sparat = ladda(&self.fil);
+        self.vantar_som_ny.store(false, Ordering::SeqCst);
+    }
+}
+
+impl Programuppdaterare {
+    /// Läser det sparade läget, reder upp det som en omstart lämnat halvfärdigt, och startar
+    /// uppdateringens tråd.
+    pub fn starta(mut inst: Installning) -> Programuppdaterare {
+        if inst.enhet.is_none() {
+            inst.enhet = systemd_enhet(&inst.rot);
+        }
+        let fil = tillstandsfil(&inst.mapp, &inst.komponent);
+        let b = Biljett::vid(&fil);
+        let mut s = ladda(&fil);
+        // Är det här den nya versionen? Det avgörs på programfilen som kör, inte på
+        // versionsnumret (som inte går att lita på för ett program byggt på roboten).
+        let jag_ar_ny = s.byte.as_ref().is_some_and(|x| sha256_hex(&inst.korande).as_deref() == Some(x.ny_sha256.as_str()));
+        let (mut vantar_som_ny, mut avsluta) = (false, false);
+        if b.bekraftas.exists() {
+            // Bekräftelsen var bestämd men inte färdigskriven när programmet slutade.
+            if let Some(byte) = slutfor_bekraftelse(&fil) {
+                byte.overvakare().avrusta();
+            }
+            s = ladda(&fil);
+        } else if b.aterstalls.exists() || (b.vantar.exists() && !jag_ar_ny && std::fs::rename(&b.vantar, &b.aterstalls).is_ok()) {
+            // Återgången var bestämd men inte färdig, eller så kör det gamla programmet fast
+            // utfallet är öppet: då blev bytet aldrig av (strömmen bröts strax före).
+            if let Some(byte) = slutfor_atergang(&fil) {
+                byte.overvakare().avrusta();
+            }
+            s = ladda(&fil);
+            // Är det här den nya versionen ska den inte köra vidare: den gamla ligger på plats.
+            avsluta = jag_ar_ny;
+        } else if b.vantar.exists() && jag_ar_ny {
+            if let Some(byte) = &s.byte {
+                s.lage = ProgramLage::Vantar { version: byte.version.clone(), fran: byte.fran.clone(), text: TEXT_KONTROLLERAR.into() };
+                spara(&fil, &s);
+                pagarfil(&inst.rot, true);
+                vantar_som_ny = true;
+            }
+        } else {
+            // Ingenting väntar på att avgöras.
+            let fore = s.lage.clone();
+            s.lage = match s.lage {
+                ProgramLage::Pagar { version, .. } => {
+                    // Programmet slutade under hämtningen eller kontrollen, före bytet.
+                    if let Some(mal) = &inst.malfil {
+                        let _ = std::fs::remove_file(bredvid(mal, "ny"));
+                    }
+                    let _ = std::fs::remove_dir_all(inst.mapp.join("program-hamtat").join(&inst.komponent));
+                    pagarfil(&inst.rot, false);
+                    ProgramLage::Misslyckad { version, text: "Robotens program startade om under uppdateringen, innan något hade bytts. Ingenting har ändrats på roboten.".into() }
+                }
+                ProgramLage::Vantar { version, fran, .. } if jag_ar_ny => ProgramLage::Klar { version, fran },
+                ProgramLage::Vantar { version, fran, .. } => {
+                    ProgramLage::GickTillbaka { text: format!("Den nya versionen ({version}) kör inte. Roboten kör den förra versionen ({fran})."), version, fran }
+                }
+                // Ett gammalt "klar" gäller inte längre om programmet sedan har bytts på annat
+                // sätt (installerat för hand): då är det en annan version som kör.
+                ProgramLage::Klar { version, .. } if version != inst.version => ProgramLage::Vilar,
+                l @ (ProgramLage::Klar { .. } | ProgramLage::Misslyckad { .. } | ProgramLage::GickTillbaka { .. }) => l,
+                _ => ProgramLage::Vilar,
+            };
+            if s.lage != fore {
+                spara(&fil, &s);
+            }
+        }
+        let delat = Arc::new(Delat {
+            inre: Mutex::new(Inre { sparat: s, bild: Bild::default(), bild_nar: None, erbjudande: None, klara: 0, frisk_sedan: None, port: None }),
+            inst,
+            fil,
+            vantar_som_ny: AtomicBool::new(vantar_som_ny),
+            avsluta: AtomicBool::new(avsluta),
+            slut: AtomicBool::new(false),
+            forutsattningar: Mutex::new(None),
+            skrivprov: Mutex::new(None),
+        });
+        let (tx, rx) = mpsc::channel();
+        let d = delat.clone();
+        std::thread::Builder::new()
+            .name("programuppdatering".into())
+            .spawn(move || loop {
+                match rx.recv_timeout(VARV) {
+                    Ok(order) => {
+                        match order {
+                            Order::Sok => d.sok(),
+                            Order::Uppdatera(version) => d.uppdatera(&version),
+                        }
+                        d.inre.lock().unwrap().klara += 1;
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                }
+                d.bevaka();
+            })
+            .expect("tråden för programuppdateringen gick inte att starta");
+        Programuppdaterare { delat, tx }
+    }
+
+    /// robotd:s senaste besked om roboten. Anropas från huvudloopen varje statusvarv.
+    pub fn lagesbild(&self, bild: Bild) {
+        let mut i = self.delat.inre.lock().unwrap();
+        i.bild = bild;
+        i.bild_nar = Some(Instant::now());
+    }
+
+    /// Antal order (sök, uppdatera) som är färdigbehandlade sedan start.
+    pub fn klara_order(&self) -> u64 {
+        self.delat.inre.lock().unwrap().klara
+    }
+
+    /// En uppdatering av programmet är på gång (hämtning, byte eller väntan på bekräftelse).
+    /// Då ska styrkortets firmware inte uppdateras.
+    pub fn pagar(&self) -> bool {
+        let i = self.delat.inre.lock().unwrap();
+        i.sparat.lage.pagar() || i.sparat.lage.vantar()
+    }
+
+    /// Ska robotd vägra aktivering och uppdrag? Från att bytet förbereds tills den nya
+    /// versionen är bekräftad: programmet ska strax avslutas, eller är inte kontrollerat än.
+    pub fn sparrar_korning(&self) -> bool {
+        if self.delat.avsluta.load(Ordering::SeqCst) {
+            return true;
+        }
+        let i = self.delat.inre.lock().unwrap();
+        i.sparat.lage.vantar() || matches!(i.sparat.lage, ProgramLage::Pagar { steg, .. } if steg >= 5)
+    }
+
+    /// Det här är den nya versionen, och den har inte bekräftat än. (Robotstyrnings robotd
+    /// håller länken till Car_Client under tiden, så att styrkortets svar syns.)
+    pub fn vantar_pa_bekraftelse(&self) -> bool {
+        self.delat.vantar_som_ny.load(Ordering::SeqCst)
+    }
+
+    /// robotd ska avsluta sig nu (ordnat, med noll till styrkortet), så att systemd startar
+    /// programmet som ligger på plats.
+    pub fn dags_att_avsluta(&self) -> bool {
+        self.delat.avsluta.load(Ordering::SeqCst)
+    }
+
+    /// Läget, för robotd:s status till klienterna.
+    pub fn status(&self) -> ProgramStatus {
+        let (lage, bild, datum, avvisad) = {
+            let i = self.delat.inre.lock().unwrap();
+            (i.sparat.lage.clone(), i.bild_nar.filter(|n| n.elapsed() <= BILD_FARSK).map(|_| i.bild.clone()), i.sparat.listans_datum.clone(), i.sparat.avvisad.clone())
+        };
+        let mut sparrar = bild.map(|b| b.sparrar).unwrap_or_default();
+        if !(lage.pagar() || lage.vantar()) {
+            sparrar.extend(self.delat.fasta_hinder());
+        }
+        ProgramStatus {
+            version: self.delat.inst.version.clone(),
+            version_okand: Version::tolka(&self.delat.inst.version).is_none_or(|v| v.okand()),
+            plattform: self.delat.inst.plattform.clone(),
+            lage,
+            sparrar,
+            listans_datum: datum,
+            provbygge: crate::PROVBYGGE,
+            avvisad,
+        }
+    }
+
+    pub fn sok(&self) {
+        let _ = self.tx.send(Order::Sok);
+    }
+
+    /// Börjar uppdateringen till `version`. `Err` = den började inte, med orsaken.
+    pub fn uppdatera(&self, version: &str) -> Result<(), String> {
+        {
+            let i = self.delat.inre.lock().unwrap();
+            if i.sparat.lage.pagar() || i.sparat.lage.vantar() {
+                return Err("En uppdatering av robotens program pågår redan.".into());
+            }
+            match &i.erbjudande {
+                Some(e) if e.version.to_string() == version => {}
+                _ => return Err("Den versionen är inte den roboten erbjöd. Sök ny version igen.".into()),
+            }
+        }
+        let hinder = self.delat.alla_hinder();
+        if !hinder.is_empty() {
+            return Err(format!("Roboten är inte redo: {}", hinder.join(" ")));
+        }
+        self.tx.send(Order::Uppdatera(version.to_string())).map_err(|_| "uppdateringens tråd har slutat".to_string())
+    }
+}
+
+impl Drop for Programuppdaterare {
+    fn drop(&mut self) {
+        self.delat.slut.store(true, Ordering::SeqCst);
+    }
+}
+
+#[cfg(test)]
+mod tester;

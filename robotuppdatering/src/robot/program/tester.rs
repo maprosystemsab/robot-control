@@ -1,0 +1,916 @@
+//! Hela varvet för robotens eget program mot en låtsasrobot: en liten webbserver i stället
+//! för vår server, ett skript i stället för systemctl, riktiga små program (byggda med cc)
+//! som "robotd", och testet självt i rollen som systemd: det "startar om" programmet genom
+//! att skapa en ny [`Programuppdaterare`] med det som då ligger på programmets plats, och
+//! låter "tiden gå ut" genom att anropa [`aterstall_om_obekraftad`] som övervakaren gör.
+
+use super::*;
+use crate::beskrivning::prov;
+use crate::robot::tester::FRO;
+use std::collections::HashMap;
+use std::io::{Read, Write};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+const GAMMAL: &str = "0.1.0+202612010000";
+const NY: &str = "0.1.0+202612030000";
+const PAKET: &str = "robotd-prov";
+const ENHET: &str = "robotd-prov.service";
+const TIMER: &str = "robotprogram-aterstall-robotd-prov.timer";
+
+type Filer = Arc<Mutex<HashMap<String, Vec<u8>>>>;
+
+/// Uppdateringsmappen på en webbserver. Med `langsam` satt dröjer svaren på programfiler.
+fn server(filer: Filer, langsam: Arc<AtomicBool>) -> String {
+    let lyssnare = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let adress = format!("http://{}/p/", lyssnare.local_addr().unwrap());
+    std::thread::spawn(move || {
+        for strom in lyssnare.incoming() {
+            let Ok(mut strom) = strom else { continue };
+            let mut buf = [0u8; 2048];
+            let n = strom.read(&mut buf).unwrap_or(0);
+            let fraga = String::from_utf8_lossy(&buf[..n]).to_string();
+            let namn = fraga.split_whitespace().nth(1).unwrap_or("").trim_start_matches("/p/").to_string();
+            if namn != MANIFESTFIL && langsam.load(Ordering::SeqCst) {
+                std::thread::sleep(Duration::from_millis(500));
+            }
+            let svar = filer.lock().unwrap().get(&namn).cloned();
+            let _ = match svar {
+                Some(b) => strom.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", b.len()).as_bytes()).and_then(|_| strom.write_all(&b)),
+                None => strom.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
+            };
+        }
+    });
+    adress
+}
+
+/// Ett riktigt litet program för den här datorn som svarar `text` på `--version`. Byggs med
+/// cc (som Rust ändå behöver för att länka) och sparas, så att varje version byggs en gång.
+fn program(text: &str) -> Vec<u8> {
+    static BYGGDA: Mutex<Option<HashMap<String, Vec<u8>>>> = Mutex::new(None);
+    let mut byggda = BYGGDA.lock().unwrap();
+    let byggda = byggda.get_or_insert_with(HashMap::new);
+    if let Some(b) = byggda.get(text) {
+        return b.clone();
+    }
+    let d = std::env::temp_dir().join(format!("robotuppdatering-program-cc-{}", std::process::id()));
+    std::fs::create_dir_all(&d).unwrap();
+    let (c, ut) = (d.join("p.c"), d.join("p"));
+    std::fs::write(&c, format!("#include <stdio.h>\nint main(void) {{ puts(\"{text}\"); return 0; }}\n")).unwrap();
+    let kod = std::process::Command::new("cc").arg("-o").arg(&ut).arg(&c).status().expect("proven behöver cc för att bygga ett låtsasprogram");
+    assert!(kod.success(), "cc kunde inte bygga låtsasprogrammet");
+    let b = std::fs::read(&ut).unwrap();
+    byggda.insert(text.to_string(), b.clone());
+    b
+}
+
+fn lista_med(lopnummer: u64, paket: &str, version: &str, plattform: &str, fil: &[u8], kraver: &str) -> Vec<u8> {
+    let namn = filnamn(version, plattform);
+    let text = format!(
+        r#"{{"format":1,"lopnummer":{lopnummer},"skapad":"2026-12-03T10:00:00Z","paket":{{"firmware":{{"version":"31.3","filer":{{}}}},"{paket}":{{"version":"{version}","nyheter":"Snabbare start","kraver":{{{kraver}}},"filer":{{"{plattform}":{{"fil":"{namn}","storlek":{},"sha256":"{}"}}}}}}}}}}"#,
+        fil.len(),
+        prov::hex(&prov::sha256(fil))
+    );
+    prov::signerat(&text, &prov::nyckel(FRO).0)
+}
+
+fn filnamn(version: &str, plattform: &str) -> String {
+    format!("{PAKET}-{}-{plattform}", version.replace('+', "-"))
+}
+
+fn har_plattform() -> &'static str {
+    crate::program::plattform().unwrap()
+}
+
+/// Det som spelar robotd:s huvudloop för en startad uppdaterare.
+struct Process {
+    u: Arc<Programuppdaterare>,
+    lever: Arc<AtomicBool>,
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        self.lever.store(false, Ordering::SeqCst);
+    }
+}
+
+struct Rigg {
+    d: PathBuf,
+    filer: Filer,
+    langsam: Arc<AtomicBool>,
+    inst: Installning,
+    /// Huvudloopen går (lägesbilder skickas).
+    frisk: Arc<AtomicBool>,
+    kort_svarar: Arc<AtomicBool>,
+    sparrar: Arc<Mutex<Vec<String>>>,
+    kortversion: Arc<Mutex<Option<String>>>,
+    /// Styrporten: finns lyssnaren går det att ansluta.
+    lyssnare: Mutex<Option<std::net::TcpListener>>,
+    p: Option<Process>,
+}
+
+impl Rigg {
+    /// En robot som kör [`GAMMAL`], och en server med [`NY`] för den här datorns plattform.
+    fn ny(namn: &str) -> Rigg {
+        Rigg::med(namn, |_| {})
+    }
+
+    fn med(namn: &str, andra: impl FnOnce(&mut Installning)) -> Rigg {
+        let d = std::env::temp_dir().join(format!("robotuppdatering-programprov-{}-{namn}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.join("bin")).unwrap();
+        let mal = d.join("bin/robotd");
+        skriv_program(&mal, &program(GAMMAL));
+        // Låtsas-systemctl: skriver upp anropen. `is-active` svarar med innehållet i filen
+        // "aktiv" (annars "active"), och `enable` misslyckas om filen "fel_enable" finns.
+        let systemctl = d.join("systemctl");
+        std::fs::write(
+            &systemctl,
+            format!(
+                "#!/bin/sh\nD='{}'\necho \"$*\" >> \"$D/systemctl.log\"\ncase \"$1\" in\n is-active) if [ -e \"$D/aktiv\" ]; then cat \"$D/aktiv\"; else echo active; fi ;;\n enable) [ -e \"$D/fel_enable\" ] && {{ echo 'Failed to enable unit' >&2; exit 1; }} ;;\nesac\nexit 0\n",
+                d.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&systemctl, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+        let filer: Filer = Default::default();
+        let langsam = Arc::new(AtomicBool::new(false));
+        let kalla = server(filer.clone(), langsam.clone());
+        let lyssnare = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut inst = Installning {
+            kalla,
+            mapp: d.join("tillstand"),
+            rot: d.join("rot"),
+            komponent: PAKET.into(),
+            version: GAMMAL.into(),
+            plattform: Some(har_plattform().into()),
+            malfil: Some(mal),
+            korande: d.join("korande"),
+            nyckel: None,
+            styrport: Some(lyssnare.local_addr().unwrap().to_string()),
+            enhet: Some(ENHET.into()),
+            systemctl,
+            tidsgrans: Duration::from_secs(60),
+            frisk_tid: Duration::from_millis(300),
+        };
+        andra(&mut inst);
+        let mut r = Rigg {
+            d,
+            filer,
+            langsam,
+            inst,
+            frisk: Arc::new(AtomicBool::new(true)),
+            kort_svarar: Arc::new(AtomicBool::new(true)),
+            sparrar: Default::default(),
+            kortversion: Arc::new(Mutex::new(Some("31.3".into()))),
+            lyssnare: Mutex::new(Some(lyssnare)),
+            p: None,
+        };
+        r.publicera(10, NY, &program(NY));
+        assert!(r.starta(), "programmet på plats ska gå att starta");
+        r
+    }
+
+    fn mal(&self) -> PathBuf {
+        self.inst.malfil.clone().unwrap()
+    }
+
+    fn gammal(&self) -> PathBuf {
+        PathBuf::from(format!("{}.gammal", self.mal().display()))
+    }
+
+    fn tillstandsfil(&self) -> PathBuf {
+        tillstandsfil(&self.inst.mapp, PAKET)
+    }
+
+    fn publicera(&self, lopnummer: u64, version: &str, fil: &[u8]) {
+        self.publicera_med(lopnummer, version, har_plattform(), fil, "");
+    }
+
+    fn publicera_med(&self, lopnummer: u64, version: &str, plattform: &str, fil: &[u8], kraver: &str) {
+        let mut f = self.filer.lock().unwrap();
+        f.insert(filnamn(version, plattform), fil.to_vec());
+        f.insert(MANIFESTFIL.into(), lista_med(lopnummer, PAKET, version, plattform, fil, kraver));
+    }
+
+    /// "systemd startar programmet": det som ligger på programmets plats blir det som kör,
+    /// och uppger sin egen version. Ger `false` om programmet inte går att starta.
+    fn starta(&mut self) -> bool {
+        self.p = None;
+        std::fs::copy(self.mal(), &self.inst.korande).unwrap();
+        let Ok(version) = fraga_version(&self.inst.korande, Duration::from_secs(5)) else { return false };
+        let mut inst = self.inst.clone();
+        inst.version = version;
+        let u = Arc::new(Programuppdaterare::starta(inst));
+        let lever = Arc::new(AtomicBool::new(true));
+        let (u2, lever2, frisk, kort, sparrar, kortversion) = (u.clone(), lever.clone(), self.frisk.clone(), self.kort_svarar.clone(), self.sparrar.clone(), self.kortversion.clone());
+        std::thread::spawn(move || {
+            while lever2.load(Ordering::SeqCst) {
+                if frisk.load(Ordering::SeqCst) {
+                    u2.lagesbild(Bild { sparrar: sparrar.lock().unwrap().clone(), kort_svarar: kort.load(Ordering::SeqCst), kortversion: kortversion.lock().unwrap().clone() });
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+        });
+        self.p = Some(Process { u, lever });
+        // Huvudloopen hinner skicka sina första lägesbilder.
+        std::thread::sleep(Duration::from_millis(60));
+        true
+    }
+
+    /// "Programmet dör": ingen uppdaterare finns längre.
+    fn dod(&mut self) {
+        self.p = None;
+    }
+
+    fn u(&self) -> &Programuppdaterare {
+        &self.p.as_ref().expect("programmet kör inte").u
+    }
+
+    fn status(&self) -> ProgramStatus {
+        self.u().status()
+    }
+
+    fn tills(&self, villkor: impl Fn(&ProgramStatus) -> bool) {
+        for _ in 0..600 {
+            if villkor(&self.status()) {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        panic!("blev aldrig så: {:?}", self.status());
+    }
+
+    fn vanta(&self, fore: u64) -> ProgramLage {
+        for _ in 0..1200 {
+            if self.u().klara_order() > fore {
+                return self.status().lage;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+        panic!("blev aldrig klar: {:?}", self.status());
+    }
+
+    fn sok(&self) -> ProgramLage {
+        let fore = self.u().klara_order();
+        self.u().sok();
+        self.vanta(fore)
+    }
+
+    /// Söker och uppdaterar till [`NY`]. Ger läget när uppdateraren är klar med sin del
+    /// (`Vantar` när den nya versionen ligger på plats).
+    fn uppdatera(&self) -> ProgramLage {
+        assert_eq!(self.sok(), ProgramLage::NyFinns { version: NY.into(), nyheter: "Snabbare start".into() });
+        let fore = self.u().klara_order();
+        self.u().uppdatera(NY).unwrap();
+        self.vanta(fore)
+    }
+
+    /// Söker och uppdaterar till [`NY`], och kräver att den nya versionen kom på plats.
+    fn byt_in(&self) {
+        let lage = self.uppdatera();
+        assert!(lage.vantar(), "den nya versionen skulle ligga på plats: {lage:?}");
+    }
+
+    fn systemctl(&self) -> Vec<String> {
+        std::fs::read_to_string(self.d.join("systemctl.log")).unwrap_or_default().lines().map(str::to_string).collect()
+    }
+
+    fn enhetsfil(&self, namn: &str) -> PathBuf {
+        self.inst.rot.join("etc/systemd/system").join(namn)
+    }
+
+    fn biljetter(&self) -> Vec<String> {
+        let mut b: Vec<String> = std::fs::read_dir(&self.inst.mapp)
+            .map(|l| l.flatten().map(|e| e.file_name().to_string_lossy().to_string()).filter(|n| n.ends_with(".vantar") || n.ends_with(".bekraftas") || n.ends_with(".aterstalls")).collect())
+            .unwrap_or_default();
+        b.sort();
+        b
+    }
+
+    fn pa_plats(&self) -> String {
+        fraga_version(&self.mal(), Duration::from_secs(5)).unwrap_or_else(|e| format!("startar inte: {e}"))
+    }
+
+    /// Övervakarens tid går ut (det systemd gör när timern löser ut).
+    fn tiden_gar_ut(&self) {
+        aterstall_om_obekraftad(&self.tillstandsfil());
+    }
+}
+
+fn skriv_program(fil: &Path, innehall: &[u8]) {
+    std::fs::write(fil, innehall).unwrap();
+    std::fs::set_permissions(fil, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+}
+
+fn misslyckad(l: &ProgramLage) -> String {
+    match l {
+        ProgramLage::Misslyckad { text, .. } => text.clone(),
+        annat => panic!("väntade en misslyckad uppdatering: {annat:?}"),
+    }
+}
+
+fn hinder(l: &ProgramLage) -> String {
+    match l {
+        ProgramLage::Hinder { text } => text.clone(),
+        annat => panic!("väntade ett hinder: {annat:?}"),
+    }
+}
+
+/// Ingenting är ändrat på roboten: programmet är det gamla, ingen övervakare, ingen biljett.
+fn orort(r: &Rigg) {
+    assert_eq!(r.pa_plats(), GAMMAL, "programmet på plats ska vara det gamla");
+    assert!(r.biljetter().is_empty(), "{:?}", r.biljetter());
+    assert!(!r.enhetsfil(TIMER).exists(), "övervakaren ska inte finnas kvar");
+    assert!(!r.inst.rot.join(crate::robot::PAGARFIL).exists());
+    assert!(!r.u().dags_att_avsluta());
+}
+
+#[test]
+fn hela_varvet_ny_version_bekraftas() {
+    let mut r = Rigg::ny("varv");
+    let s = r.status();
+    assert_eq!((s.version.as_str(), s.version_okand, s.plattform.as_deref(), &s.lage, s.sparrar.is_empty()), (GAMMAL, false, Some(har_plattform()), &ProgramLage::Vilar, true));
+    let lage = r.uppdatera();
+    // Den nya ligger på plats, den gamla är sparad, övervakaren är igång och läget står på disken.
+    assert!(matches!(&lage, ProgramLage::Vantar { version, fran, .. } if version == NY && fran == GAMMAL), "{lage:?}");
+    assert_eq!(r.pa_plats(), NY);
+    assert_eq!(std::fs::read(r.gammal()).unwrap(), program(GAMMAL));
+    assert_eq!(r.biljetter(), vec![format!("program-{PAKET}.vantar")]);
+    assert!(r.u().dags_att_avsluta() && r.u().sparrar_korning());
+    assert!(r.inst.rot.join(crate::robot::PAGARFIL).exists(), "lägesbytet ska vara spärrat under tiden");
+    // Övervakaren: enheterna ligger där systemd läser dem (också efter en omstart av roboten),
+    // och kör den GAMLA programfilen, inte den nya.
+    let tjanst = std::fs::read_to_string(r.enhetsfil(&TIMER.replace(".timer", ".service"))).unwrap();
+    assert!(tjanst.contains(&format!("ExecStart=\"{}\" --aterstall-om-obekraftad \"{}\"", r.gammal().display(), r.tillstandsfil().display())), "{tjanst}");
+    let timer = std::fs::read_to_string(r.enhetsfil(TIMER)).unwrap();
+    assert!(timer.contains("OnActiveSec=60") && timer.contains("WantedBy=timers.target"), "{timer}");
+    let anrop = r.systemctl();
+    assert_eq!(anrop, vec!["daemon-reload".to_string(), format!("enable --now {TIMER}"), format!("is-active {TIMER}")]);
+    assert!(matches!(ladda(&r.tillstandsfil()).lage, ProgramLage::Vantar { .. }));
+
+    // Programmet avslutas och systemd startar det nya. Det bekräftar när det varit friskt en stund.
+    assert!(r.starta());
+    assert_eq!(r.status().version, NY);
+    assert!(r.status().lage.vantar() && r.u().sparrar_korning() && r.u().vantar_pa_bekraftelse());
+    r.tills(|s| matches!(s.lage, ProgramLage::Klar { .. }));
+    assert_eq!(r.status().lage, ProgramLage::Klar { version: NY.into(), fran: GAMMAL.into() });
+    assert!(!r.u().sparrar_korning() && !r.u().dags_att_avsluta());
+    assert!(r.biljetter().is_empty(), "{:?}", r.biljetter());
+    assert!(!r.enhetsfil(TIMER).exists() && !r.inst.rot.join(crate::robot::PAGARFIL).exists());
+    assert!(r.systemctl().contains(&format!("disable --now {TIMER}")));
+    assert!(matches!(ladda(&r.tillstandsfil()).lage, ProgramLage::Klar { .. }));
+    assert_eq!(r.pa_plats(), NY);
+    // Den hämtade filen är städad.
+    assert_eq!(std::fs::read_dir(r.inst.mapp.join("program-hamtat").join(PAKET)).map(|l| l.count()).unwrap_or(0), 0);
+    // Övervakaren som löser ut i efterhand (eller en gång till) rör ingenting.
+    let fore = r.systemctl().len();
+    r.tiden_gar_ut();
+    assert_eq!(r.pa_plats(), NY);
+    assert!(matches!(ladda(&r.tillstandsfil()).lage, ProgramLage::Klar { .. }));
+    assert!(!r.systemctl()[fore..].iter().any(|a| a.starts_with("restart") || a.starts_with("kill")), "{:?}", r.systemctl());
+    // Resultatet står kvar efter ännu en omstart.
+    assert!(r.starta());
+    assert_eq!(r.status().lage, ProgramLage::Klar { version: NY.into(), fran: GAMMAL.into() });
+    // Samma version igen är ingen uppdatering.
+    assert_eq!(r.sok(), ProgramLage::Aktuell);
+    assert!(r.u().uppdatera(NY).is_err());
+    // Byts programmet sedan för hand (installerat över SSH) gäller det gamla "klar" inte längre.
+    let klar = ProgramLage::Klar { version: NY.into(), fran: GAMMAL.into() };
+    spara(&r.tillstandsfil(), &Sparat { lage: klar, ..ladda(&r.tillstandsfil()) });
+    skriv_program(&r.mal(), &program("0.1.0+202612050000"));
+    assert!(r.starta());
+    assert_eq!((r.status().version.as_str(), r.status().lage), ("0.1.0+202612050000", ProgramLage::Vilar));
+}
+
+#[test]
+fn skrivprovet_nots_inte_pa_minneskortet() {
+    // Statusen frågas flera gånger i sekunden så länge robotd går. Provet av att det går att
+    // skriva bredvid programmet lämnar inga filer efter sig och görs inte om varje gång.
+    let r = Rigg::ny("skrivprov");
+    let bin = r.mal().parent().unwrap().to_path_buf();
+    let andrad = || std::fs::metadata(&bin).unwrap().modified().unwrap();
+    assert!(r.status().sparrar.is_empty());
+    let fore = andrad();
+    std::thread::sleep(Duration::from_millis(30));
+    for _ in 0..50 {
+        assert!(r.status().sparrar.is_empty());
+    }
+    *r.u().delat.forutsattningar.lock().unwrap() = None;
+    assert!(r.status().sparrar.is_empty());
+    assert_eq!(andrad(), fore, "mappen med programmet ska inte ha skrivits i");
+    assert_eq!(std::fs::read_dir(&bin).unwrap().count(), 1, "bara programmet ligger där");
+    // Går det inte att skriva där syns det, senast när en uppdatering börjar.
+    let las = |mapp: &Path, bara_lasa: bool| std::fs::set_permissions(mapp, std::os::unix::fs::PermissionsExt::from_mode(if bara_lasa { 0o555 } else { 0o755 })).unwrap();
+    las(&bin, true);
+    // (Den som kör proven som root får skriva ändå: då finns inget att se.)
+    if std::fs::write(bin.join("prov"), b"").is_err() {
+        assert!(matches!(r.sok(), ProgramLage::NyFinns { .. }));
+        let fore = r.u().klara_order();
+        r.u().uppdatera(NY).unwrap();
+        let text = misslyckad(&r.vanta(fore));
+        assert!(text.contains("får inte skriva") && text.contains("Ingenting har ändrats"), "{text}");
+    }
+    las(&bin, false);
+    let _ = std::fs::remove_file(bin.join("prov"));
+}
+
+#[test]
+fn ny_version_som_hanger_gar_tillbaka() {
+    // Den nya versionen startar men blir aldrig frisk (huvudloopen går inte): den skriver
+    // aldrig någon bekräftelse. Övervakaren, som inte är beroende av den, byter tillbaka.
+    let mut r = Rigg::ny("hanger");
+    r.byt_in();
+    r.frisk.store(false, Ordering::SeqCst);
+    assert!(r.starta());
+    std::thread::sleep(Duration::from_millis(700));
+    assert!(r.status().lage.vantar(), "utan frisk huvudloop bekräftas ingenting: {:?}", r.status().lage);
+    let fore = r.systemctl().len();
+    r.tiden_gar_ut();
+    assert_eq!(r.pa_plats(), GAMMAL);
+    // Tjänsten startas om med våld (ett program som hänger lyder inte en vanlig begäran).
+    let anrop = r.systemctl()[fore..].to_vec();
+    let plats = |del: &str| anrop.iter().position(|a| a == del).unwrap_or_else(|| panic!("{del} saknas: {anrop:?}"));
+    assert!(plats(&format!("kill -s SIGKILL {ENHET}")) < plats(&format!("restart --no-block {ENHET}")), "{anrop:?}");
+    assert!(anrop.contains(&format!("reset-failed {ENHET}")) && anrop.contains(&format!("disable --now {TIMER}")), "{anrop:?}");
+    assert!(r.biljetter().is_empty() && !r.enhetsfil(TIMER).exists() && !r.inst.rot.join(crate::robot::PAGARFIL).exists());
+    // Det gamla programmet startar och säger rakt ut vad som hände.
+    r.frisk.store(true, Ordering::SeqCst);
+    assert!(r.starta());
+    let s = r.status();
+    assert_eq!(s.version, GAMMAL);
+    assert!(matches!(&s.lage, ProgramLage::GickTillbaka { version, fran, text } if version == NY && fran == GAMMAL && text.contains("bekräftade inte")), "{:?}", s.lage);
+    assert_eq!(s.avvisad.as_deref(), Some(NY));
+    assert!(!r.u().sparrar_korning() && !r.u().dags_att_avsluta());
+    // Versionen erbjuds igen (felet kan ha varit tillfälligt), men det syns att den har provats.
+    assert!(matches!(r.sok(), ProgramLage::NyFinns { .. }));
+    assert_eq!(r.status().avvisad.as_deref(), Some(NY));
+}
+
+#[test]
+fn ny_version_som_kraschar_direkt_gar_tillbaka() {
+    // Den nya versionen svarar på --version men går inte som robotd: den dör varje gång
+    // systemd startar den, och hinner aldrig läsa något tillstånd. Ingen kod ur den nya
+    // versionen behövs för att komma tillbaka.
+    let mut r = Rigg::ny("kraschar");
+    r.byt_in();
+    r.dod();
+    r.tiden_gar_ut();
+    assert_eq!(r.pa_plats(), GAMMAL);
+    assert!(r.systemctl().contains(&format!("restart --no-block {ENHET}")));
+    assert!(r.starta());
+    assert!(matches!(r.status().lage, ProgramLage::GickTillbaka { .. }), "{:?}", r.status().lage);
+}
+
+#[test]
+fn styrporten_och_styrkortet_ska_svara_innan_den_nya_bekraftas() {
+    let mut r = Rigg::ny("frisk");
+    r.byt_in();
+    // Servern lyssnar inte: ingen bekräftelse, hur länge huvudloopen än går.
+    let lyssnare = r.lyssnare.lock().unwrap().take().unwrap();
+    let adress = lyssnare.local_addr().unwrap();
+    drop(lyssnare);
+    assert!(r.starta());
+    std::thread::sleep(Duration::from_millis(700));
+    assert!(r.status().lage.vantar(), "{:?}", r.status().lage);
+    *r.lyssnare.lock().unwrap() = Some(std::net::TcpListener::bind(adress).unwrap());
+    // Styrkortet svarade före bytet, så det ska svara efteråt också.
+    r.kort_svarar.store(false, Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(700));
+    assert!(r.status().lage.vantar(), "{:?}", r.status().lage);
+    r.kort_svarar.store(true, Ordering::SeqCst);
+    r.tills(|s| matches!(s.lage, ProgramLage::Klar { .. }));
+}
+
+#[test]
+fn ett_tyst_styrkort_fore_bytet_kravs_inte_efterat() {
+    // Svarade kortet inte före uppdateringen (det kan vara just det den nya versionen
+    // rättar) krävs det inte heller för bekräftelsen.
+    let mut r = Rigg::ny("tyst-kort");
+    r.kort_svarar.store(false, Ordering::SeqCst);
+    r.byt_in();
+    assert!(r.starta());
+    r.tills(|s| matches!(s.lage, ProgramLage::Klar { .. }));
+}
+
+#[test]
+fn overvakaren_och_bekraftelsen_kan_inte_bada_vinna() {
+    // Övervakaren hinner först: den nya versionen, som fortfarande kör och nu blir frisk,
+    // får inte skriva "klar" över återgången.
+    let mut r = Rigg::ny("kapplopning");
+    r.byt_in();
+    r.frisk.store(false, Ordering::SeqCst);
+    assert!(r.starta());
+    r.tiden_gar_ut();
+    r.frisk.store(true, Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(800));
+    assert!(matches!(ladda(&r.tillstandsfil()).lage, ProgramLage::GickTillbaka { .. }));
+    assert_eq!(r.pa_plats(), GAMMAL);
+    assert!(!matches!(r.status().lage, ProgramLage::Klar { .. }), "{:?}", r.status().lage);
+}
+
+#[test]
+fn omstart_av_roboten_under_vantan() {
+    // Roboten startas om (strömmen bryts) innan den nya versionen hunnit bekräfta. Enheterna
+    // ligger kvar på disken (systemd startar klockan igen vid uppstart), och den nya
+    // versionen börjar om sin kontroll.
+    let mut r = Rigg::ny("omstart");
+    r.byt_in();
+    r.frisk.store(false, Ordering::SeqCst);
+    assert!(r.starta());
+    assert!(r.status().lage.vantar());
+    // /run töms vid omstart.
+    let _ = std::fs::remove_file(r.inst.rot.join(crate::robot::PAGARFIL));
+    assert!(r.starta());
+    assert!(r.status().lage.vantar() && r.enhetsfil(TIMER).exists());
+    r.tills(|_| r.inst.rot.join(crate::robot::PAGARFIL).exists());
+    r.frisk.store(true, Ordering::SeqCst);
+    r.tills(|s| matches!(s.lage, ProgramLage::Klar { .. }));
+    assert!(!r.enhetsfil(TIMER).exists());
+}
+
+#[test]
+fn stromavbrott_precis_fore_bytet() {
+    // Allt är förberett (den gamla sparad, övervakaren igång) men strömmen bryts innan den
+    // nya filen lagts på plats. Det gamla programmet startar och reder upp det.
+    let mut r = Rigg::ny("fore-bytet");
+    std::fs::create_dir_all(&r.inst.mapp).unwrap();
+    std::fs::write(r.inst.mapp.join("prov-do-fore-bytet"), b"").unwrap();
+    assert!(matches!(r.sok(), ProgramLage::NyFinns { .. }));
+    r.u().uppdatera(NY).unwrap();
+    r.tills(|_| r.inst.mapp.join("prov-dog").exists());
+    assert!(r.enhetsfil(TIMER).exists() && r.biljetter().len() == 1);
+    assert_eq!(r.pa_plats(), GAMMAL);
+    std::fs::remove_file(r.inst.mapp.join("prov-do-fore-bytet")).unwrap();
+    assert!(r.starta());
+    let text = misslyckad(&r.status().lage);
+    assert!(text.contains("Ingenting har ändrats"), "{text}");
+    orort(&r);
+    // Övervakaren som löser ut senare hittar ingenting att göra.
+    let fore = r.systemctl().len();
+    r.tiden_gar_ut();
+    assert_eq!(r.pa_plats(), GAMMAL);
+    assert!(!r.systemctl()[fore..].iter().any(|a| a.starts_with("restart")));
+    assert!(matches!(r.sok(), ProgramLage::NyFinns { .. }));
+}
+
+#[test]
+fn stromavbrott_precis_fore_bytet_och_overvakaren_hinner_forst() {
+    let mut r = Rigg::ny("fore-bytet-2");
+    std::fs::create_dir_all(&r.inst.mapp).unwrap();
+    std::fs::write(r.inst.mapp.join("prov-do-fore-bytet"), b"").unwrap();
+    assert!(matches!(r.sok(), ProgramLage::NyFinns { .. }));
+    r.u().uppdatera(NY).unwrap();
+    r.tills(|_| r.inst.mapp.join("prov-dog").exists());
+    assert!(r.enhetsfil(TIMER).exists() && r.biljetter().len() == 1);
+    r.dod();
+    r.tiden_gar_ut();
+    assert_eq!(r.pa_plats(), GAMMAL);
+    assert!(misslyckad(&ladda(&r.tillstandsfil()).lage).contains("Ingenting har ändrats"));
+    assert!(r.starta());
+    assert!(misslyckad(&r.status().lage).contains("Ingenting har ändrats"));
+    orort(&r);
+}
+
+#[test]
+fn stromavbrott_precis_efter_bytet() {
+    // Den nya filen ligger på plats men läget "väntar" hann inte sparas. Den nya versionen
+    // ser själv att det är den som kör, och övervakaren ser det på filen.
+    for (namn, ny_startar) in [("efter-bytet-ny", true), ("efter-bytet-overvakare", false)] {
+        let mut r = Rigg::ny(namn);
+        std::fs::create_dir_all(&r.inst.mapp).unwrap();
+        std::fs::write(r.inst.mapp.join("prov-do-efter-bytet"), b"").unwrap();
+        assert!(matches!(r.sok(), ProgramLage::NyFinns { .. }));
+        r.u().uppdatera(NY).unwrap();
+        r.tills(|_| r.inst.mapp.join("prov-dog").exists());
+        assert_eq!(r.pa_plats(), NY);
+        assert!(ladda(&r.tillstandsfil()).lage.pagar(), "läget hann inte bli \"väntar\"");
+        if ny_startar {
+            assert!(r.starta());
+            assert!(r.status().lage.vantar(), "{:?}", r.status().lage);
+            r.tills(|s| matches!(s.lage, ProgramLage::Klar { .. }));
+            assert_eq!(r.status().lage, ProgramLage::Klar { version: NY.into(), fran: GAMMAL.into() });
+        } else {
+            r.dod();
+            r.tiden_gar_ut();
+            assert_eq!(r.pa_plats(), GAMMAL);
+            assert!(r.starta());
+            assert!(matches!(r.status().lage, ProgramLage::GickTillbaka { .. }), "{:?}", r.status().lage);
+        }
+    }
+}
+
+#[test]
+fn avbruten_atergang_gors_klar() {
+    // Övervakaren hann bestämma sig för att gå tillbaka men dog innan den var klar.
+    for (namn, av_overvakaren) in [("avbruten-overvakare", true), ("avbruten-robotd", false)] {
+        let mut r = Rigg::ny(namn);
+        r.byt_in();
+        r.dod();
+        let b = Biljett::vid(&r.tillstandsfil());
+        std::fs::rename(&b.vantar, &b.aterstalls).unwrap();
+        assert_eq!(r.pa_plats(), NY);
+        if av_overvakaren {
+            // Klockan löser ut igen (efter en omstart av roboten).
+            r.tiden_gar_ut();
+        } else {
+            // Den nya versionen startar, ser att återgången är bestämd, gör klart den och avslutar sig.
+            assert!(r.starta());
+            assert!(r.u().dags_att_avsluta());
+        }
+        assert_eq!(r.pa_plats(), GAMMAL);
+        assert!(r.biljetter().is_empty() && !r.enhetsfil(TIMER).exists());
+        assert!(r.starta());
+        assert!(matches!(r.status().lage, ProgramLage::GickTillbaka { .. }), "{:?}", r.status().lage);
+        assert!(!r.u().dags_att_avsluta());
+    }
+}
+
+#[test]
+fn avbruten_bekraftelse_gors_klar() {
+    // Den nya versionen hann bestämma att den är frisk men dog innan "klar" var sparat.
+    let mut r = Rigg::ny("avbruten-bekraftelse");
+    r.byt_in();
+    r.dod();
+    let b = Biljett::vid(&r.tillstandsfil());
+    std::fs::rename(&b.vantar, &b.bekraftas).unwrap();
+    // Övervakaren backar inte en bekräftad version.
+    r.tiden_gar_ut();
+    assert_eq!(r.pa_plats(), NY);
+    assert!(matches!(ladda(&r.tillstandsfil()).lage, ProgramLage::Klar { .. }));
+    assert!(r.biljetter().is_empty() && !r.enhetsfil(TIMER).exists());
+    assert!(r.starta());
+    assert_eq!(r.status().lage, ProgramLage::Klar { version: NY.into(), fran: GAMMAL.into() });
+}
+
+#[test]
+fn utan_den_sparade_gamla_versionen_sags_det_rakt_ut() {
+    let mut r = Rigg::ny("gammal-borta");
+    r.byt_in();
+    r.dod();
+    std::fs::remove_file(r.gammal()).unwrap();
+    r.tiden_gar_ut();
+    assert_eq!(r.pa_plats(), NY, "det finns ingenting att gå tillbaka till");
+    let text = misslyckad(&ladda(&r.tillstandsfil()).lage);
+    assert!(text.contains("gick inte att lägga tillbaka") && text.contains("Mapro"), "{text}");
+    assert!(r.biljetter().is_empty());
+}
+
+#[test]
+fn en_stoppad_tjanst_startas_inte_av_overvakaren() {
+    // På en robot med båda lägena kan tjänsten vara stoppad med flit (lägesbytet efter en
+    // omstart av roboten). Programmet byts tillbaka, men tjänsten startas inte.
+    let mut r = Rigg::ny("stoppad");
+    r.byt_in();
+    r.dod();
+    std::fs::write(r.d.join("aktiv"), "inactive\n").unwrap();
+    r.tiden_gar_ut();
+    assert_eq!(r.pa_plats(), GAMMAL);
+    assert!(!r.systemctl().iter().any(|a| a.starts_with("restart") || a.starts_with("kill")), "{:?}", r.systemctl());
+}
+
+#[test]
+fn utan_overvakare_byts_ingenting() {
+    let r = Rigg::ny("ingen-overvakare");
+    std::fs::write(r.d.join("fel_enable"), b"").unwrap();
+    let text = misslyckad(&r.uppdatera());
+    assert!(text.contains("övervakningen") && text.contains("Ingenting har ändrats"), "{text}");
+    orort(&r);
+    assert!(!r.gammal().exists() && !PathBuf::from(format!("{}.ny", r.mal().display())).exists());
+    assert!(misslyckad(&ladda(&r.tillstandsfil()).lage).contains("Ingenting har ändrats"));
+}
+
+#[test]
+fn andrad_fil_fel_dator_och_provbygge_byts_aldrig_in() {
+    let r = Rigg::ny("fil");
+    // Listan lovar en fil; servern lämnar en annan med samma längd.
+    let mut annan = program(NY);
+    let n = annan.len();
+    annan[n - 1] ^= 1;
+    r.filer.lock().unwrap().insert(filnamn(NY, har_plattform()), annan);
+    let text = misslyckad(&r.uppdatera());
+    assert!(text.contains("stämmer inte med beskrivningen") && text.contains("Ingenting har ändrats"), "{text}");
+    orort(&r);
+    // För lång fil.
+    r.filer.lock().unwrap().insert(filnamn(NY, har_plattform()), [program(NY), b"mer".to_vec()].concat());
+    assert!(misslyckad(&r.uppdatera()).contains("stämmer inte med beskrivningen"));
+    // Rätt signerad, men inget program: ett skript som annars hade svarat rätt på --version.
+    r.publicera(11, NY, format!("#!/bin/sh\necho {NY}\n").as_bytes());
+    assert!(misslyckad(&r.uppdatera()).contains("inget program för den här robotens dator"));
+    // Ett program för en annan sorts dator, utlagt under den här plattformens namn.
+    let annan_dator = if har_plattform() == "linux-aarch64" { "linux-x86_64" } else { "linux-aarch64" };
+    r.publicera(12, NY, &crate::program::prov::elf(annan_dator, b"resten av programmet"));
+    assert!(misslyckad(&r.uppdatera()).contains("inget program för den här robotens dator"));
+    // Ett provbygge (märket i filen) installeras aldrig av ett vanligt program. (Körs proven
+    // själva med provnyckeln påslagen gäller det inte: ett provbygge godtar provbyggen.)
+    if !crate::PROVBYGGE {
+        r.publicera(13, NY, &[program(NY), b"ROBOTUPPDATERING-PROVBYGGE-MED-PROVNYCKEL".to_vec()].concat());
+        let text = misslyckad(&r.uppdatera());
+        assert!(text.contains("provbygge"), "{text}");
+        r.publicera(14, NY, &program(&format!("{NY} PROVBYGGE")));
+        assert!(misslyckad(&r.uppdatera()).contains("provbygge"));
+    }
+    // Ett program som uppger en annan version än listan lovar, och ett som inte går att starta.
+    r.publicera(15, NY, &program("0.1.0+202612029999"));
+    let text = misslyckad(&r.uppdatera());
+    assert!(text.contains("uppger version 0.1.0+202612029999") && text.contains("Ingenting har ändrats"), "{text}");
+    r.publicera(16, NY, &crate::program::prov::elf(har_plattform(), b"inget riktigt program"));
+    let text = misslyckad(&r.uppdatera());
+    assert!(text.contains("gick inte att starta"), "{text}");
+    orort(&r);
+    assert_eq!(std::fs::read_dir(r.inst.mapp.join("program-hamtat").join(PAKET)).map(|l| l.count()).unwrap_or(0), 0, "hämtade filer städas");
+    // Och till sist en riktig, så att riggen bevisligen kan lyckas.
+    r.publicera(17, NY, &program(NY));
+    r.byt_in();
+}
+
+#[test]
+fn fel_signatur_aterspelad_lista_och_aldre_version() {
+    let r = Rigg::ny("lista");
+    let text = r#"{"format":1,"lopnummer":99,"paket":{}}"#;
+    r.filer.lock().unwrap().insert(MANIFESTFIL.into(), prov::signerat(text, &prov::nyckel(FRO + 1).0));
+    assert!(hinder(&r.sok()).contains("signaturen stämmer inte"));
+    r.filer.lock().unwrap().remove(MANIFESTFIL);
+    assert!(hinder(&r.sok()).contains("når inte uppdateringsservern"));
+    r.publicera(20, NY, &program(NY));
+    assert!(matches!(r.sok(), ProgramLage::NyFinns { .. }));
+    r.publicera(19, NY, &program(NY));
+    assert!(hinder(&r.sok()).contains("äldre uppdateringslista"));
+    assert!(r.u().uppdatera(NY).is_err(), "erbjudandet gäller inte längre");
+    // Aldrig bakåt: en äldre version och samma version är ingen uppdatering.
+    r.publicera(21, "0.1.0+202611300000", &program("0.1.0+202611300000"));
+    assert_eq!(r.sok(), ProgramLage::Aktuell);
+    r.publicera(22, GAMMAL, &program(GAMMAL));
+    assert_eq!(r.sok(), ProgramLage::Aktuell);
+    // Bara den erbjudna versionen går att begära, och listan läses om när uppdateringen börjar.
+    r.publicera(23, NY, &program(NY));
+    assert!(matches!(r.sok(), ProgramLage::NyFinns { .. }));
+    assert!(r.u().uppdatera("0.1.0+202612040000").is_err());
+    r.publicera(24, "0.1.0+202612040000", &program("0.1.0+202612040000"));
+    let fore = r.u().klara_order();
+    r.u().uppdatera(NY).unwrap();
+    assert!(misslyckad(&r.vanta(fore)).contains("Sök igen"));
+    orort(&r);
+    // Listan har inget paket för den här sortens robot: ingenting att göra.
+    let utan = r#"{"format":1,"lopnummer":30,"skapad":"2026-12-03T10:00:00Z","paket":{"sentinant":{"version":"0.1.0+1","filer":{}}}}"#;
+    r.filer.lock().unwrap().insert(MANIFESTFIL.into(), prov::signerat(utan, &prov::nyckel(FRO).0));
+    assert_eq!(r.sok(), ProgramLage::Aktuell);
+}
+
+#[test]
+fn saknad_plattform_sags_tydligt() {
+    // Listan har en nyare version, men ingen fil för den här robotens dator.
+    let r = Rigg::ny("plattform");
+    r.publicera_med(11, NY, "linux-ovanlig", &program(NY), "");
+    let text = hinder(&r.sok());
+    assert!(text.contains("finns inte för den här robotens dator") && text.contains(har_plattform()), "{text}");
+    assert!(r.u().uppdatera(NY).is_err());
+    // En robot vars dator det inte finns några färdiga program för alls.
+    let r = Rigg::med("plattform-ingen", |i| i.plattform = None);
+    assert!(r.status().sparrar.iter().any(|s| s.contains("finns inga färdiga program")), "{:?}", r.status().sparrar);
+    assert!(hinder(&r.sok()).contains("finns inga färdiga program"));
+}
+
+#[test]
+fn okand_version_raknas_som_aldre_an_allt_i_listan() {
+    // Programmet är byggt på roboten utan git och uppger bara "0.1.0": det säger ingenting.
+    let mut r = Rigg::ny("okand-version");
+    skriv_program(&r.mal(), &program("7.1.0"));
+    assert!(r.starta());
+    let s = r.status();
+    assert_eq!((s.version.as_str(), s.version_okand), ("7.1.0", true));
+    // Listans version har lägre nummer men ett byggnummer: den erbjuds.
+    r.publicera(11, "0.0.9+202601010000", &program("0.0.9+202601010000"));
+    assert_eq!(r.sok(), ProgramLage::NyFinns { version: "0.0.9+202601010000".into(), nyheter: "Snabbare start".into() });
+    let fore = r.u().klara_order();
+    r.u().uppdatera("0.0.9+202601010000").unwrap();
+    assert!(matches!(r.vanta(fore), ProgramLage::Vantar { fran, .. } if fran == "7.1.0"));
+    assert!(r.starta());
+    r.tills(|s| matches!(s.lage, ProgramLage::Klar { .. }));
+    assert!(!r.status().version_okand);
+}
+
+#[test]
+fn sparrarna_stoppar_fore_och_under_hamtningen() {
+    let r = Rigg::ny("sparrar");
+    assert!(matches!(r.sok(), ProgramLage::NyFinns { .. }));
+    *r.sparrar.lock().unwrap() = vec!["AKTIVERA är på. Stäng av den.".into()];
+    r.tills(|s| !s.sparrar.is_empty());
+    let nej = r.u().uppdatera(NY).unwrap_err();
+    assert!(nej.contains("AKTIVERA"), "{nej}");
+    orort(&r);
+    // Föraren slår på AKTIVERA medan filen hämtas: uppdateringen avbryts, ingenting byts.
+    r.sparrar.lock().unwrap().clear();
+    r.tills(|s| s.sparrar.is_empty());
+    r.langsam.store(true, Ordering::SeqCst);
+    let fore = r.u().klara_order();
+    r.u().uppdatera(NY).unwrap();
+    r.tills(|s| matches!(s.lage, ProgramLage::Pagar { steg: 2, .. }));
+    assert!(r.u().pagar() && !r.u().sparrar_korning(), "under hämtningen går roboten att köra");
+    *r.sparrar.lock().unwrap() = vec!["AKTIVERA är på. Stäng av den.".into()];
+    let text = misslyckad(&r.vanta(fore));
+    assert!(text.contains("AKTIVERA") && text.contains("Ingenting har ändrats"), "{text}");
+    orort(&r);
+    // Utan färskt besked från huvudloopen börjar ingenting.
+    r.sparrar.lock().unwrap().clear();
+    r.langsam.store(false, Ordering::SeqCst);
+    assert!(matches!(r.sok(), ProgramLage::NyFinns { .. }));
+    r.frisk.store(false, Ordering::SeqCst);
+    std::thread::sleep(Duration::from_millis(BILD_FARSK.as_millis() as u64 + 100));
+    assert!(r.u().uppdatera(NY).unwrap_err().contains("färskt besked"));
+}
+
+#[test]
+fn krypterad_fil_oppnas_bara_med_ratt_nyckel() {
+    // SentinAnt-robotens program ligger bara krypterat på servern (<fil>.krypt).
+    let nyckel = [5u8; 32];
+    let mut r = Rigg::med("krypterad", |i| i.nyckel = Some(nyckel));
+    let namn = filnamn(NY, har_plattform());
+    let klar = r.filer.lock().unwrap().remove(&namn).unwrap();
+    r.filer.lock().unwrap().insert(format!("{namn}.krypt"), crate::beskrivning::kryptera(&[6u8; 32], &klar).unwrap());
+    let text = misslyckad(&r.uppdatera());
+    assert!(text.contains("stämmer inte med beskrivningen"), "{text}");
+    orort(&r);
+    r.filer.lock().unwrap().insert(format!("{namn}.krypt"), crate::beskrivning::kryptera(&nyckel, &klar).unwrap());
+    r.byt_in();
+    assert_eq!(std::fs::read(r.mal()).unwrap(), klar);
+    assert!(r.starta());
+    r.tills(|s| matches!(s.lage, ProgramLage::Klar { .. }));
+}
+
+#[test]
+fn krav_pa_firmware_och_andra_komponenter() {
+    let r = Rigg::ny("krav");
+    r.publicera_med(11, NY, har_plattform(), &program(NY), r#""firmware":"31.4""#);
+    let text = hinder(&r.sok());
+    assert!(text.contains("firmware") && text.contains("31.4") && text.contains("31.3"), "{text}");
+    *r.kortversion.lock().unwrap() = Some("31.4".into());
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(matches!(r.sok(), ProgramLage::NyFinns { .. }));
+    // Styrkortet tyst: versionen är okänd, och okänt räknas aldrig som uppfyllt.
+    *r.kortversion.lock().unwrap() = None;
+    std::thread::sleep(Duration::from_millis(100));
+    assert!(hinder(&r.sok()).contains("inte känd"));
+    // En komponent som inte finns på roboten gäller kravet inte; en okänd komponent stoppar.
+    r.publicera_med(12, NY, har_plattform(), &program(NY), r#""car_client":"99.0""#);
+    assert!(matches!(r.sok(), ProgramLage::NyFinns { .. }));
+    r.publicera_med(13, NY, har_plattform(), &program(NY), r#""nagot_okant":"1.0""#);
+    assert!(hinder(&r.sok()).contains("nagot_okant"));
+}
+
+#[test]
+fn tillstandet_krockar_inte_med_firmwarens_eller_en_annan_robotd() {
+    // På en robot med båda lägena delar två robotd (och firmwareuppdateringen) samma mapp.
+    let mut r = Rigg::ny("delad-mapp");
+    std::fs::create_dir_all(&r.inst.mapp).unwrap();
+    let firmware = r.inst.mapp.join("tillstand.json");
+    std::fs::write(&firmware, br#"{"lage":{"Klar":{"version":"31.3","fran":"31.2","anmarkningar":[]}}}"#).unwrap();
+    let fore = std::fs::read(&firmware).unwrap();
+    r.byt_in();
+    // Den andra robotd (annat paket) ser ingenting av det, och rör det inte.
+    let mut annan = r.inst.clone();
+    annan.komponent = "robotd-annan".into();
+    annan.korande = r.mal();
+    let u = Programuppdaterare::starta(annan);
+    assert_eq!(u.status().lage, ProgramLage::Vilar);
+    assert!(!u.sparrar_korning() && !u.dags_att_avsluta());
+    drop(u);
+    assert_eq!(r.biljetter(), vec![format!("program-{PAKET}.vantar")]);
+    assert!(r.enhetsfil(TIMER).exists());
+    assert!(r.starta());
+    r.tills(|s| matches!(s.lage, ProgramLage::Klar { .. }));
+    assert_eq!(std::fs::read(&firmware).unwrap(), fore, "firmwarens tillstånd är orört");
+    assert_eq!(tillstandsfil(&r.inst.mapp, PAKET).file_name().unwrap().to_str().unwrap(), format!("program-{PAKET}.json"));
+}
+
+#[test]
+fn utan_tjanst_som_startar_om_programmet_gar_det_inte() {
+    // Startat för hand (ingen systemd-enhet): ingenting skulle starta det nya programmet.
+    let r = Rigg::med("ingen-tjanst", |i| i.enhet = None);
+    assert!(r.status().sparrar.iter().any(|s| s.contains("inte som en tjänst")), "{:?}", r.status().sparrar);
+    assert!(matches!(r.sok(), ProgramLage::NyFinns { .. }));
+    assert!(r.u().uppdatera(NY).unwrap_err().contains("inte som en tjänst"));
+    orort(&r);
+    // Enheten läses ur /proc/self/cgroup när den inte är angiven.
+    let rot = r.d.join("rot2");
+    std::fs::create_dir_all(rot.join("proc/self")).unwrap();
+    std::fs::write(rot.join("proc/self/cgroup"), "0::/system.slice/sentinant-robotd.service\n").unwrap();
+    assert_eq!(systemd_enhet(&rot).as_deref(), Some("sentinant-robotd.service"));
+    std::fs::write(rot.join("proc/self/cgroup"), "12:pids:/system.slice/robotd.service\n1:name=systemd:/system.slice/robotd.service\n").unwrap();
+    assert_eq!(systemd_enhet(&rot).as_deref(), Some("robotd.service"));
+    std::fs::write(rot.join("proc/self/cgroup"), "0::/user.slice/user-1000.slice/session-3.scope\n").unwrap();
+    assert_eq!(systemd_enhet(&rot), None);
+    assert_eq!(systemd_enhet(&r.d.join("finns-inte")), None);
+}
+
+#[test]
+fn programmet_som_startar_om_mitt_i_hamtningen_har_inte_andrat_nagot() {
+    let mut r = Rigg::ny("omstart-mitt-i");
+    r.langsam.store(true, Ordering::SeqCst);
+    assert!(matches!(r.sok(), ProgramLage::NyFinns { .. }));
+    r.u().uppdatera(NY).unwrap();
+    r.tills(|s| matches!(s.lage, ProgramLage::Pagar { steg: 2, .. }));
+    assert!(r.starta());
+    let text = misslyckad(&r.status().lage);
+    assert!(text.contains("startade om") && text.contains("Ingenting har ändrats"), "{text}");
+    orort(&r);
+}

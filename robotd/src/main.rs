@@ -9,6 +9,7 @@ mod firmware;
 mod gpio_lighting;
 mod lidar;
 mod ramp;
+mod robotprogram;
 mod router;
 mod serial_bridge;
 mod server;
@@ -37,6 +38,21 @@ async fn main() {
         println!("{}{}", firmware::VERSION, if robotuppdatering::PROVBYGGE { " PROVBYGGE" } else { "" });
         return;
     }
+    // Övervakaren efter en uppdatering av robotd (en systemd-klocka kör den GAMLA programfilen
+    // så här): har den nya versionen inte bekräftat att den fungerar läggs den gamla tillbaka
+    // och tjänsten startas om. Ingenting annat i robotd startas, och inga inställningar läses.
+    {
+        let args: Vec<String> = std::env::args().skip(1).collect();
+        if let Some(i) = args.iter().position(|a| a == "--aterstall-om-obekraftad") {
+            let Some(fil) = args.get(i + 1) else {
+                eprintln!("Användning: robotd --aterstall-om-obekraftad TILLSTÅNDSFIL");
+                std::process::exit(2);
+            };
+            let tillbaka = robotuppdatering::robot::program::aterstall_om_obekraftad(Path::new(fil));
+            println!("{}", if tillbaka { "Den nya versionen bekräftade inte: roboten har gått tillbaka till den förra." } else { "Ingenting att gå tillbaka från." });
+            return;
+        }
+    }
     tracing_subscriber::fmt::init();
 
     // ROBOTD_CONFIG: annan inställningsfil (prov utan hårdvara). Ändringar som robotd själv
@@ -62,9 +78,14 @@ async fn main() {
     // uppdateraren behöver kortets svar för att göra klart, och utan länken skulle den efter
     // en lyckad skrivning tro att kortet är tyst och skriva tillbaka den gamla firmwaren
     // (sett vid provet på FMV 2 2026-11-27: uppdateringen stod still tills någon anslöt igen).
-    let (fw_pagar_tx, fw_pagar_rx) = tokio::sync::watch::channel(false);
+    //
+    // Av samma skäl hålls länken medan en ny version av robotd väntar på att bekräftas (se
+    // robotprogram.rs): svarade styrkortet före bytet ska det svara efteråt också, och det
+    // ska inte bero på att föraren hunnit ansluta igen.
+    let program = robotprogram::starta(&cfg.program, &cfg.firmware, &cfg.bind_addr);
+    let (fw_pagar_tx, fw_pagar_rx) = tokio::sync::watch::channel(program.vantar_pa_bekraftelse());
     let lank_onskas = {
-        let (tx, rx) = tokio::sync::watch::channel(false);
+        let (tx, rx) = tokio::sync::watch::channel(*fw_pagar_rx.borrow());
         let (mut klienter, mut fw) = (server.clients_connected.clone(), fw_pagar_rx);
         tokio::spawn(async move {
             loop {
@@ -78,6 +99,9 @@ async fn main() {
         });
         rx
     };
+    // När robotd ska avsluta sig för att den nya versionen ska starta (eller för att roboten
+    // gått tillbaka till den förra): tiden då det upptäcktes.
+    let mut avslutas_sedan: Option<Instant> = None;
     let link = match cfg.car_client_addr.parse() {
         Ok(addr) => Some(car_client_link::spawn(
             car_client_link::LinkParams {
@@ -195,6 +219,29 @@ async fn main() {
                 let now = Instant::now();
                 let dt = now.duration_since(last_tick).as_secs_f32();
                 last_tick = now;
+
+                // Robotens program är bytt (eller återställt): avsluta ordnat, så att systemd
+                // startar programmet som nu ligger på plats. Spärrarna har redan sett till att
+                // roboten står still; här nollas allt ändå, och statusen hinner gå ut till
+                // klienten och noll till Car_Client innan robotd slutar.
+                if program.dags_att_avsluta() {
+                    target_throttle = 0.0;
+                    target_steering = 0.0;
+                    target_pivot = false;
+                    throttle_ramp.reset(0.0);
+                    steering_ramp.reset(0.0);
+                    match avslutas_sedan {
+                        None => {
+                            tracing::warn!("Robotens program är bytt: robotd avslutas om en sekund så att systemd startar programmet som ligger på plats.");
+                            avslutas_sedan = Some(now);
+                        }
+                        Some(t) if now.duration_since(t) > Duration::from_secs(1) => {
+                            tracing::warn!("robotd avslutas (uppdatering av robotens program).");
+                            std::process::exit(0);
+                        }
+                        Some(_) => {}
+                    }
+                }
 
                 // Gräsläget: filen till lidarenheten varje sekund medan föraren har det på
                 // och kommandona kommer (Car_Client kör då sakta, se /run/lidar).
@@ -328,13 +375,33 @@ async fn main() {
                             markfel: firmware::markfel(cfg.firmware.variant.as_deref(), Path::new("/")),
                         };
                         let fw = telemetry.fw.zip(telemetry.board_at).filter(|_| svarar).map(|(v, nar)| (v, nar.into_std()));
-                        f.lagesbild(firmware::lagesbild(fw, firmware::sparrar(&lage), telemetry.lagesknapp_at.map(|nar| nar.into_std()), moget));
-                        status.firmware = Some(f.status());
+                        // Styrkortet uppdateras inte medan robotens program byts, och tvärtom.
+                        let mut fw_sparrar = firmware::sparrar(&lage);
+                        if program.pagar() {
+                            fw_sparrar.push("Robotens program uppdateras. Vänta tills det är klart.".into());
+                        }
+                        f.lagesbild(firmware::lagesbild(fw, fw_sparrar, telemetry.lagesknapp_at.map(|nar| nar.into_std()), moget));
+                        let fw_status = f.status();
+                        // Robotens eget program: samma spärrar (utom dem som bara gäller kortet).
+                        // Att lägesbilden kommer är också den nya versionens tecken på att huvudloopen går.
+                        program.lagesbild(robotuppdatering::robot::program::Bild {
+                            sparrar: robotprogram::sparrar(&lage, Some(&fw_status)),
+                            kort_svarar: svarar,
+                            kortversion: fw.map(|((huvud, under), _)| format!("{huvud}.{under}")),
+                        });
+                        status.firmware = Some(fw_status);
                         let pagar = f.pagar();
-                        fw_pagar_tx.send_if_modified(|v| std::mem::replace(v, pagar) != pagar);
+                        // Länken till Car_Client hålls under firmwareuppdateringen, och medan en
+                        // ny version av robotd väntar på att bekräftas.
+                        let lank = pagar || program.vantar_pa_bekraftelse();
+                        fw_pagar_tx.send_if_modified(|v| std::mem::replace(v, lank) != lank);
                         if pagar {
                             status.kor_sparr = Some(relay_protocol::firmware::TEXT_UPPDATERING_PAGAR.to_string());
                         }
+                    }
+                    status.program = Some(program.status());
+                    if program.sparrar_korning() {
+                        status.kor_sparr = Some(relay_protocol::firmware::TEXT_PROGRAM_BYTS.to_string());
                     }
 
                     // Körlogg: en fil per körning (medan länken till styrkortet är uppe,
@@ -354,6 +421,14 @@ async fn main() {
 
                     // Aldrig vänta på nätverket här — hellre tappa en status.
                     let _ = server.status_broadcast.try_send(status);
+                } else {
+                    // Ingen länk till styrkortet (fel adress i inställningarna): ingen status
+                    // går ut, men uppdateraren ska ändå veta att huvudloopen går.
+                    program.lagesbild(robotuppdatering::robot::program::Bild {
+                        sparrar: vec!["Roboten har ingen länk till styrkortet (car_client_addr).".into()],
+                        kort_svarar: false,
+                        kortversion: None,
+                    });
                 }
             }
             _ = display_tick.tick() => {
@@ -377,8 +452,9 @@ async fn main() {
                 cmds_since_log += 1;
                 last_activated = cmd.activated;
                 tracing::debug!("Kommando mottaget: throttle={} steering={}", cmd.throttle, cmd.steering);
-                // Medan styrkortet uppdateras gäller ingen aktivering.
-                let aktiverad = cmd.activated && !fw_pagar();
+                // Medan styrkortet uppdateras gäller ingen aktivering, och inte heller medan
+                // robotens program byts eller den nya versionen ännu inte är kontrollerad.
+                let aktiverad = cmd.activated && !fw_pagar() && !program.sparrar_korning();
                 // Klienten nollar redan när AKTIVERA är av, men robotd litar inte på det.
                 let clean = |v: f32| if aktiverad && v.is_finite() { v.clamp(-1.0, 1.0) } else { 0.0 };
                 target_throttle = clean(cmd.throttle);
@@ -429,6 +505,21 @@ async fn main() {
                                 let _ = respond_to.send(RobotMessage::FirmwareSvar { ok: false, text }).await;
                             }
                             None => {}
+                        }
+                    }
+                    RobotRequest::Program { kommando, respond_to } => {
+                        use relay_protocol::firmware::ProgramKommando;
+                        tracing::info!("Föraren: robotens program {kommando:?}.");
+                        match kommando {
+                            ProgramKommando::Sok => program.sok(),
+                            // Bara ett nej skickas som svar: hur det går syns i statusen.
+                            ProgramKommando::Uppdatera { version } => match program.uppdatera(&version) {
+                                Ok(()) => tracing::warn!("Uppdateringen av robotens program till {version} har börjat."),
+                                Err(text) => {
+                                    tracing::warn!("Robotens program: gjordes inte: {text}");
+                                    let _ = respond_to.send(RobotMessage::ProgramSvar { ok: false, text }).await;
+                                }
+                            },
                         }
                     }
                     // Medan styrkortet uppdateras får ingenting annat läsa eller skriva i det.

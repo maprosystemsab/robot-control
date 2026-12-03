@@ -49,6 +49,8 @@ pub struct NetLink {
     pub test_spin_reply: Option<(u8, bool, String)>,
     /// Robotens nej på en begäran om firmwaren (lyckades, text).
     pub firmware_reply: Option<(bool, String)>,
+    /// Robotens nej på en begäran om robotens eget program (lyckades, text).
+    pub program_reply: Option<(bool, String)>,
 }
 
 /// Svar från robotd om körloggarna.
@@ -82,6 +84,8 @@ enum LinkUpdate {
     TestSpin(u8, bool, String),
     /// Roboten gjorde inte det som begärdes om firmwaren (lyckades, text).
     FirmwareSvar(bool, String),
+    /// Roboten gjorde inte det som begärdes om sitt eget program (lyckades, text).
+    ProgramSvar(bool, String),
 }
 
 impl NetLink {
@@ -103,6 +107,7 @@ impl NetLink {
             drive_log_reply: None,
             test_spin_reply: None,
             firmware_reply: None,
+            program_reply: None,
         }
     }
 
@@ -158,6 +163,7 @@ impl NetLink {
                 LinkUpdate::DriveLogs(r) => self.drive_log_reply = Some(r),
                 LinkUpdate::TestSpin(id, ok, msg) => self.test_spin_reply = Some((id, ok, msg)),
                 LinkUpdate::FirmwareSvar(ok, text) => self.firmware_reply = Some((ok, text)),
+                LinkUpdate::ProgramSvar(ok, text) => self.program_reply = Some((ok, text)),
             }
         }
     }
@@ -218,6 +224,14 @@ impl NetLink {
     pub fn firmware(&self, kommando: relay_protocol::firmware::FirmwareKommando) {
         if let Some(tx) = &self.request_tx {
             let _ = tx.try_send(ClientMessage::Firmware(kommando));
+        }
+    }
+
+    /// Robotens eget program (robotd): sök ny version, uppdatera. Läget kommer i statusen
+    /// (`StatusUpdate::program`), ett nej i `program_reply`.
+    pub fn program(&self, kommando: relay_protocol::firmware::ProgramKommando) {
+        if let Some(tx) = &self.request_tx {
+            let _ = tx.try_send(ClientMessage::Program(kommando));
         }
     }
 
@@ -345,6 +359,9 @@ async fn run_connection(
                                 }
                                 RobotMessage::FirmwareSvar { ok, text } => {
                                     let _ = updates_tx.send(LinkUpdate::FirmwareSvar(ok, text)).await;
+                                }
+                                RobotMessage::ProgramSvar { ok, text } => {
+                                    let _ = updates_tx.send(LinkUpdate::ProgramSvar(ok, text)).await;
                                 }
                                 RobotMessage::VescTestSpin { can_id, ok, message } => {
                                     let _ = updates_tx.send(LinkUpdate::TestSpin(can_id, ok, message)).await;

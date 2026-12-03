@@ -71,6 +71,8 @@ pub struct RobotConfig {
     pub vehicle: VehicleConfig,
     /// Uppdateringen av styrkortets firmware från Robotstyrning, se `firmware.rs`.
     pub firmware: crate::firmware::FirmwareConfig,
+    /// Uppdateringen av robotd själv från SentinAnt Lite, se `robotprogram.rs`. Bara för prov.
+    pub program: crate::robotprogram::ProgramConfig,
 }
 
 /// Fordonsdata som visas i Robotstyrning (2026-10-05, kundens önskemål).
@@ -230,6 +232,7 @@ impl Default for RobotConfig {
             drive: DriveConfig::default(),
             vehicle: VehicleConfig::default(),
             firmware: Default::default(),
+            program: Default::default(),
         }
     }
 }

@@ -17,4 +17,9 @@ cd "$(dirname "${BASH_SOURCE[0]}")/.."
 echo "--- Kopierar till ${PI}:robot-control ---"
 rsync -a --exclude target --exclude .git --exclude osm_tiles --include '/rise_sdvp/Linux/Car_Client/res/**' --exclude '*.png' ./ "${PI}:robot-control/"
 
-ssh -t "$PI" "cd robot-control && bash scripts/uppdatera_robotd.sh ${1:-}"
+# Koden skickas utan .git, så bygget på roboten vet inte sin version: den räknas här (tiden för
+# senaste commit, som i robotd/build.rs) och skickas med. Utan den uppger robotd bara "0.1.0",
+# och uppdateringen av robotens program från SentinAnt Lite kan inte jämföra versioner.
+BYGGE="$(TZ=UTC git log -1 --format=%cd --date=format-local:%Y%m%d%H%M 2>/dev/null || true)"
+[[ "$BYGGE" =~ ^[0-9]{12}$ ]] || BYGGE=""
+ssh -t "$PI" "cd robot-control && ROBOTD_BYGGE=$BYGGE bash scripts/uppdatera_robotd.sh ${1:-}"
