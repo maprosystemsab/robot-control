@@ -765,7 +765,8 @@ impl Delat {
 
     /// Kontrollerar att tjänsten som programmet säger sig köra i (`inst.enhet`, läst ur
     /// `/proc/self/cgroup`) verkligen är robotens egen: systemd ska säga att tjänstens
-    /// huvudprocess är just det här programmet. Återgången dödar och startar om tjänsten, och
+    /// huvudprocess är just det här programmet, och att den startar om programmet varje gång det
+    /// slutar (`Restart=always`). Återgången dödar och startar om tjänsten, och
     /// i cgroup står också en tjänst som programmet bara har startats inifrån (för hand över
     /// SSH utan egen session står där `ssh.service`). Anropas från uppdateringens tråd (den
     /// frågar systemctl): när robotd startat, vid varje sökning och alltid när en uppdatering
@@ -774,11 +775,21 @@ impl Delat {
         let Some(enhet) = self.inst.enhet.as_deref() else { return };
         let o = Overvakare { systemctl: self.inst.systemctl.clone(), rot: self.inst.rot.clone(), komponent: self.inst.komponent.clone(), logg: self.inst.mapp.join("program.log") };
         let jag = std::process::id();
-        let svar = match o.huvudprocess(enhet) {
+        let (huvud, omstart) = o.huvudprocess_och_omstart(enhet);
+        let svar = match huvud {
             Some(pid) if pid == jag => Ok(()),
             Some(pid) => Err(format!("Robotens program är inte huvudprocessen i tjänsten {enhet} (systemd säger process {pid}, programmet är process {jag}), så tjänsten får inte startas om härifrån. Kontakta Mapro.")),
             None => Err(format!("systemd säger inte vilken huvudprocess tjänsten {enhet} har, så det går inte att se att den är robotens egen. Kontakta Mapro.")),
-        };
+        }
+        // Bytet bygger på att systemd startar programmet igen när det avslutar sig (granskningen
+        // 2026-12-04b, fynd 2). Med t.ex. Restart=on-failure blir tjänsten stoppad efter det
+        // vanliga avslutet: den nya versionen startar aldrig, och övervakaren startar inte en
+        // stoppad tjänst (lägesbytet), så roboten blir utan program.
+        .and_then(|()| match omstart.as_deref() {
+            Some("always") => Ok(()),
+            Some(annat) => Err(format!("Tjänsten {enhet} startar inte om robotens program varje gång det slutar (systemd säger Restart={annat}, det ska vara Restart=always), så den nya versionen skulle inte starta. Kontakta Mapro.")),
+            None => Err(format!("systemd säger inte om tjänsten {enhet} startar om robotens program när det slutar (det ska vara Restart=always). Kontakta Mapro.")),
+        });
         // Aldrig två lås samtidigt: statusen (huvudloopen) tar låset om de fasta hindren och
         // läser sedan svaret här (granskningen 2026-12-04b, fynd 1: med låsen i olika ordning
         // låste trådarna varandra för alltid). Svaret skrivs, låset släpps, och först sedan

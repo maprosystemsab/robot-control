@@ -67,9 +67,9 @@ case "$1" in
       *.timer) if gar; then echo active; else echo inactive; fi ;;
       *) echo active ;;
     esac ;;
-  show)     # show -p MainPID ENHET, show -p SubState -p NextElapseUSecMonotonic NAMN.timer
+  show)     # show -p MainPID -p Restart ENHET, show -p SubState -p NextElapseUSecMonotonic NAMN.timer
     case "$*" in
-      *MainPID*) echo "MainPID=$(cat "$B/robotd.pid" 2>/dev/null || echo 0)" ;;
+      *MainPID*) echo "MainPID=$(cat "$B/robotd.pid" 2>/dev/null || echo 0)"; echo Restart=always ;;
       *.timer) if gar; then echo SubState=waiting; echo "NextElapseUSecMonotonic=1min 30s"; else echo SubState=dead; echo NextElapseUSecMonotonic=infinity; fi ;;
     esac ;;
   kill)     # kill -s SIGKILL ENHET
@@ -345,10 +345,10 @@ def main():
         check('robotd avslutar sig när den nya versionen ligger på plats', r.tappad(30))
         check('den nya filen ligger på programmets plats och den gamla är sparad', sha(program) == sha(ny1) and sha(program + '.gammal') == hashlib.sha256(original).hexdigest())
         namn_timer = f'robotprogram-aterstall-{PAKET}.timer'
-        # (Frågorna om tjänstens huvudprocess, `show -p MainPID`, kommer före och räknas inte här.)
+        # (Frågorna om tjänstens huvudprocess, `show -p MainPID -p Restart`, kommer före och räknas inte här.)
         utan_huvud = [a for a in systemctl() if 'MainPID' not in a]
         check('övervakaren startades före bytet, och klockan går', utan_huvud[:5] == ['daemon-reload', f'enable {namn_timer}', f'restart {namn_timer}', f'is-active {namn_timer}', f'show -p SubState -p NextElapseUSecMonotonic {namn_timer}'], systemctl())
-        check('systemd tillfrågades om tjänstens huvudprocess före bytet', systemctl()[0] == f'show -p MainPID {ENHET}', systemctl())
+        check('systemd tillfrågades om tjänstens huvudprocess före bytet', systemctl()[0] == f'show -p MainPID -p Restart {ENHET}', systemctl())
         tjanstfil = open(timerfil.replace('.timer', '.service')).read() if os.path.exists(timerfil.replace('.timer', '.service')) else ''
         check('övervakaren kör den GAMLA programfilen', f'ExecStart="{program}.gammal" --aterstall-om-obekraftad "{tillstand}"' in tjanstfil, tjanstfil)
         # Ingen ansluter: den nya versionen ska bekräfta sig ändå (robotd håller länken till

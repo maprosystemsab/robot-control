@@ -134,10 +134,13 @@ impl Overvakare {
         svar.lines().filter_map(|rad| rad.split_once('=')).map(|(namn, varde)| (namn.trim().to_string(), varde.trim().to_string())).collect()
     }
 
-    /// Tjänstens huvudprocess enligt systemd (`MainPID`). `None` = systemd svarar inte, eller
-    /// tjänsten har ingen (0: den kör inte, eller finns inte).
-    pub fn huvudprocess(&self, enhet: &str) -> Option<u32> {
-        self.visa(enhet, &["MainPID"]).into_iter().find(|(namn, _)| namn == "MainPID").and_then(|(_, pid)| pid.parse().ok()).filter(|pid| *pid != 0)
+    /// Tjänstens huvudprocess (`MainPID`) och när systemd startar om den (`Restart`), i samma
+    /// fråga. Huvudprocessen är `None` när systemd inte svarar, eller tjänsten inte har någon
+    /// (0: den kör inte, eller finns inte); `Restart` är `None` när systemd inte svarar.
+    pub fn huvudprocess_och_omstart(&self, enhet: &str) -> (Option<u32>, Option<String>) {
+        let svar = self.visa(enhet, &["MainPID", "Restart"]);
+        let varde = |namn: &str| svar.iter().find(|(n, _)| n == namn).map(|(_, v)| v.clone());
+        (varde("MainPID").and_then(|pid| pid.parse().ok()).filter(|pid| *pid != 0), varde("Restart"))
     }
 
     /// Går klockan verkligen, med en utlösning framför sig? systemd säger det med läget

@@ -153,7 +153,8 @@ impl Rigg {
         // drar upp den på nytt. `is-active` för tjänsten svarar med innehållet i filen "aktiv"
         // (annars "active"). `enable` misslyckas om filen "fel_enable" finns, och med
         // "fel_klocka" börjar klockan aldrig gå. Tjänstens huvudprocess (`show -p MainPID`)
-        // är den som anropar (provet självt), eller innehållet i filen "huvudpid".
+        // är den som anropar (provet självt), eller innehållet i filen "huvudpid", och dess
+        // `Restart=` är "always", eller innehållet i filen "restart".
         let systemctl = d.join("systemctl");
         std::fs::write(
             &systemctl,
@@ -176,6 +177,7 @@ case "$1" in
  disable) rm -f "$D/klocka" ;;
  show)
   case "$*" in *MainPID*) if [ -e "$D/huvudpid" ]; then echo "MainPID=$(cat "$D/huvudpid")"; else echo "MainPID=$PPID"; fi ;; esac
+  case "$*" in *Restart*) if [ -e "$D/restart" ]; then echo "Restart=$(cat "$D/restart")"; else echo "Restart=always"; fi ;; esac
   case "$*" in *.timer)
    if [ -e "$D/klocka" ]; then s=$(cat "$D/klocka"); else s=dead; fi
    echo "SubState=$s"
@@ -450,7 +452,7 @@ fn hela_varvet_ny_version_bekraftas() {
     // Först frågas systemd om tjänsten är robotens egen (när programmet startat, vid sökningen
     // och igen när uppdateringen börjar), sedan startas klockan.
     let anrop = r.systemctl();
-    let huvud = format!("show -p MainPID {ENHET}");
+    let huvud = format!("show -p MainPID -p Restart {ENHET}");
     assert_eq!(anrop[..3], [huvud.clone(), huvud.clone(), huvud]);
     assert_eq!(anrop[3..], vec!["daemon-reload".to_string(), format!("enable {TIMER}"), format!("restart {TIMER}"), format!("is-active {TIMER}"), format!("show -p SubState -p NextElapseUSecMonotonic {TIMER}")]);
     assert_eq!(r.klocka().as_deref(), Some("waiting"));
@@ -1343,7 +1345,7 @@ fn tjansten_ska_ha_robotens_program_som_huvudprocess() {
     // Bara en tjänst vars huvudprocess är just det här programmet får röras.
     let r = Rigg::ny("huvudprocess");
     assert!(r.status().sparrar.is_empty(), "{:?}", r.status().sparrar);
-    assert!(r.systemctl().contains(&format!("show -p MainPID {ENHET}")), "{:?}", r.systemctl());
+    assert!(r.systemctl().contains(&format!("show -p MainPID -p Restart {ENHET}")), "{:?}", r.systemctl());
     for annan in ["1", "0", ""] {
         let mut r = Rigg::ny(&format!("huvudprocess-{}", if annan.is_empty() { "tom" } else { annan }));
         std::fs::write(r.d.join("huvudpid"), annan).unwrap();
@@ -1426,4 +1428,28 @@ fn tjanstkontrollen_och_statusen_laser_inte_varandra() {
         let _ = tx.send(());
     });
     rx.recv_timeout(Duration::from_secs(10)).expect("uppdateringens tråd kom aldrig vidare");
+}
+
+#[test]
+fn tjansten_ska_startas_om_varje_gang_programmet_slutar() {
+    // Granskningen 2026-12-04b (fynd 2): bytet bygger på att systemd startar programmet igen när
+    // det avslutar sig (Restart=always). Med Restart=on-failure blir tjänsten stoppad efter
+    // robotd:s vanliga avslut: den nya versionen startar aldrig, och övervakaren hoppar över en
+    // stoppad tjänst, så roboten blir utan robotd. Det ska vara ett fast hinder.
+    for (namn, restart) in [("on-failure", "on-failure"), ("no", "no"), ("tom", "")] {
+        let mut r = Rigg::ny(&format!("restart-{namn}"));
+        std::fs::write(r.d.join("restart"), restart).unwrap();
+        assert!(r.starta());
+        r.tills(|s| s.sparrar.iter().any(|t| t.contains("Restart=always") && t.contains(ENHET)));
+        assert!(matches!(r.sok(), ProgramLage::NyFinns { .. }));
+        let nej = r.u().uppdatera(NY).unwrap_err();
+        assert!(nej.contains("Restart=always"), "{nej}");
+        orort(&r);
+        assert!(!r.gammal().exists() && !r.systemctl().iter().any(|a| a.starts_with("enable")), "{:?}", r.systemctl());
+        // Rättas tjänsten syns det vid nästa sökning, och då går uppdateringen.
+        std::fs::remove_file(r.d.join("restart")).unwrap();
+        assert!(matches!(r.sok(), ProgramLage::NyFinns { .. }));
+        r.tills(|s| s.sparrar.is_empty());
+        r.byt_in();
+    }
 }
