@@ -35,28 +35,44 @@ ENHET = 'robotd-prov.service'
 TIDSGRANS, FRISK = 15, 3
 
 SYSTEMCTL = r'''#!/usr/bin/env bash
-# Låtsas-systemctl för helhetsprovet (testa_robotprogram_latsas.py). Läser enheterna som
-# robotd skrivit och spelar det systemd gör med dem. Rör ingenting utanför provmappen.
+# Låtsas-systemctl för helhetsprovet (testa_robotprogram_latsas.py). Läser enheterna som robotd skrivit och
+# spelar det systemd gör med dem. Rör ingenting utanför provmappen.
 B='BASEN'
 echo "$*" >> "$B/systemctl.log"
+gar() { [ -e "$B/timer.pid" ] && kill -0 "$(cat "$B/timer.pid")" 2>/dev/null; }
+stoppa() { if [ -e "$B/timer.pid" ]; then pid=$(cat "$B/timer.pid"); rm -f "$B/timer.pid"; kill -- "-$pid" 2>/dev/null || kill "$pid" 2>/dev/null; fi; }
 case "$1" in
-  enable)   # enable --now NAMN.timer
-    namn="${3%.timer}"; enheter="$B/rot/etc/systemd/system"
-    sek=$(sed -n 's/^OnActiveSec=//p' "$enheter/$namn.timer")
-    kommando=$(sed -n 's/^ExecStart=//p' "$enheter/$namn.service")
-    [ -n "$sek" ] && [ -n "$kommando" ] || { echo "enheten $namn går inte att läsa" >&2; exit 1; }
+  enable)   # enable NAMN.timer: bara påslagen, så att klockan startar efter en omstart av roboten
+    namn="${2%.timer}"; enheter="$B/rot/etc/systemd/system"
     grep -q '^WantedBy=timers.target' "$enheter/$namn.timer" || { echo "klockan startar inte efter en omstart av roboten" >&2; exit 1; }
-    printf '#!/usr/bin/env bash\necho $$ > "%s/timer.pid"\nsleep %s\nrm -f "%s/timer.pid"\necho "--- klockan löste ut $(date +%%T)"\nexec %s\n' "$B" "$sek" "$B" "$kommando" > "$B/timer.sh"
-    setsid bash "$B/timer.sh" >> "$B/overvakare.log" 2>&1 < /dev/null &
-    sleep 0.3 ;;
-  disable)  # disable --now NAMN.timer: bara klockan, inte det den redan har startat
-    if [ -e "$B/timer.pid" ]; then pid=$(cat "$B/timer.pid"); rm -f "$B/timer.pid"; kill -- "-$pid" 2>/dev/null || kill "$pid" 2>/dev/null; fi ;;
+    [ -e "$B/fel_enable" ] && { echo "Failed to enable unit" >&2; exit 1; } ;;
+  restart)
+    case "$*" in
+      *.timer)   # restart NAMN.timer: klockan dras upp på nytt, med tiden räknad från nu
+        namn="${2%.timer}"; enheter="$B/rot/etc/systemd/system"
+        sek=$(sed -n 's/^OnActiveSec=//p' "$enheter/$namn.timer")
+        kommando=$(sed -n 's/^ExecStart=//p' "$enheter/$namn.service")
+        [ -n "$sek" ] && [ -n "$kommando" ] || { echo "enheten $namn går inte att läsa" >&2; exit 1; }
+        stoppa
+        printf '#!/usr/bin/env bash\necho $$ > "%s/timer.pid"\nsleep %s\nrm -f "%s/timer.pid"\necho "--- klockan löste ut $(date +%%T)"\nexec %s\n' "$B" "$sek" "$B" "$kommando" > "$B/timer.sh"
+        setsid bash "$B/timer.sh" >> "$B/overvakare.log" 2>&1 < /dev/null &
+        sleep 0.3 ;;
+      *)         # restart --no-block ENHET: "tjänsten" startar om själv
+        kill -9 "$(cat "$B/robotd.pid" 2>/dev/null)" 2>/dev/null ;;
+    esac ;;
+  stop|disable)  # disable --now NAMN.timer: bara klockan, inte det den redan har startat
+    stoppa ;;
   is-active)
     case "$2" in
-      *.timer) if [ -e "$B/timer.pid" ] && kill -0 "$(cat "$B/timer.pid")" 2>/dev/null; then echo active; else echo inactive; fi ;;
+      *.timer) if gar; then echo active; else echo inactive; fi ;;
       *) echo active ;;
     esac ;;
-  kill|restart)   # kill -s SIGKILL ENHET, restart --no-block ENHET: "tjänsten" startar om själv
+  show)     # show -p MainPID ENHET, show -p SubState -p NextElapseUSecMonotonic NAMN.timer
+    case "$*" in
+      *MainPID*) echo "MainPID=$(cat "$B/robotd.pid" 2>/dev/null || echo 0)" ;;
+      *.timer) if gar; then echo SubState=waiting; echo "NextElapseUSecMonotonic=1min 30s"; else echo SubState=dead; echo NextElapseUSecMonotonic=infinity; fi ;;
+    esac ;;
+  kill)     # kill -s SIGKILL ENHET
     kill -9 "$(cat "$B/robotd.pid" 2>/dev/null)" 2>/dev/null ;;
 esac
 exit 0
@@ -329,7 +345,10 @@ def main():
         check('robotd avslutar sig när den nya versionen ligger på plats', r.tappad(30))
         check('den nya filen ligger på programmets plats och den gamla är sparad', sha(program) == sha(ny1) and sha(program + '.gammal') == hashlib.sha256(original).hexdigest())
         namn_timer = f'robotprogram-aterstall-{PAKET}.timer'
-        check('övervakaren startades före bytet', systemctl()[:3] == ['daemon-reload', f'enable --now {namn_timer}', f'is-active {namn_timer}'], systemctl())
+        # (Frågorna om tjänstens huvudprocess, `show -p MainPID`, kommer före och räknas inte här.)
+        utan_huvud = [a for a in systemctl() if 'MainPID' not in a]
+        check('övervakaren startades före bytet, och klockan går', utan_huvud[:5] == ['daemon-reload', f'enable {namn_timer}', f'restart {namn_timer}', f'is-active {namn_timer}', f'show -p SubState -p NextElapseUSecMonotonic {namn_timer}'], systemctl())
+        check('systemd tillfrågades om tjänstens huvudprocess före bytet', systemctl()[0] == f'show -p MainPID {ENHET}', systemctl())
         tjanstfil = open(timerfil.replace('.timer', '.service')).read() if os.path.exists(timerfil.replace('.timer', '.service')) else ''
         check('övervakaren kör den GAMLA programfilen', f'ExecStart="{program}.gammal" --aterstall-om-obekraftad "{tillstand}"' in tjanstfil, tjanstfil)
         # Ingen ansluter: den nya versionen ska bekräfta sig ändå (robotd håller länken till
