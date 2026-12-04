@@ -262,6 +262,15 @@ fn bytesfil(fil: &Path) -> PathBuf {
     fil.with_extension("byte.json")
 }
 
+/// Markeringen att en ny version blev kvar utan att ha bekräftats (den förra gick inte att lägga
+/// tillbaka), bredvid tillståndsfilen `fil`: `program-<paket>.obekraftad`, med den versionens
+/// SHA-256. Den hänger inte på läget, som skrivs om (en sökning, ett nytt försök): körspärren
+/// för en version som robotd:s egen kontroll underkänner ska gälla tills den versionen är
+/// bekräftad eller ersatt (säkerhetsgranskningen 2026-12-04). Se [`Delat::avgor_sjalv`].
+fn obekraftad_fil(fil: &Path) -> PathBuf {
+    fil.with_extension("obekraftad")
+}
+
 /// Läser läget. En fil som inte går att tolka (skriven av en annan version, eller skadad) ger
 /// ett tomt läge, och det sägs i loggen: den som kör skriver sedan läget i sin egen form.
 fn ladda(fil: &Path) -> Sparat {
@@ -515,10 +524,17 @@ fn slutfor_atergang(fil: &Path, byte: &Byte) {
             }
         }
         Ok(_) => ProgramLage::Misslyckad { version: byte.version.clone(), text: "Roboten startade om innan den nya versionen hann läggas på plats. Ingenting har ändrats på roboten.".into() },
-        Err(t) => ProgramLage::Misslyckad {
-            version: byte.version.clone(),
-            text: format!("Den nya versionen ({}) bekräftade inte att den fungerar, och den förra gick inte att lägga tillbaka ({t}). Roboten har kvar den nya versionen. Kontakta Mapro.", byte.version),
-        },
+        Err(t) => {
+            // Den nya versionen blir kvar obekräftad: det ska gå att se också efter en omstart,
+            // oavsett vad läget sedan skrivs om till.
+            if let Err(fel) = skriv_sakert(&obekraftad_fil(fil), byte.ny_sha256.as_bytes()) {
+                logga(&byte.mapp, &format!("{}: MARKERINGEN ATT VERSION {} INTE ÄR BEKRÄFTAD GICK INTE ATT SPARA: {fel}", byte.komponent, byte.version));
+            }
+            ProgramLage::Misslyckad {
+                version: byte.version.clone(),
+                text: format!("Den nya versionen ({}) bekräftade inte att den fungerar, och den förra gick inte att lägga tillbaka ({t}). Roboten har kvar den nya versionen. Kontakta Mapro.", byte.version),
+            }
+        }
     };
     logga(&byte.mapp, &format!("{}: återgången avgjord: {:?}", byte.komponent, s.lage));
     spara_om_det_gar(fil, &s);
@@ -539,6 +555,7 @@ fn slutfor_bekraftelse(fil: &Path, byte: &Byte) {
     pagarfil(&byte.rot, false);
     // Den sparade förra versionen är nu den som byttes ut; kopian från uppdateringen före behövs inte mer.
     let _ = std::fs::remove_file(aldre_kopia(&byte.gammal));
+    let _ = std::fs::remove_file(obekraftad_fil(fil));
     let _ = std::fs::remove_file(&b.bekraftas);
     synka_mapp(&byte.mapp);
 }
@@ -1517,13 +1534,20 @@ impl Programuppdaterare {
                 None
             }
         };
-        // Den nya versionen, som blev kvar obekräftad när den förra inte gick att lägga tillbaka
-        // (läget säger att uppdateringen till just den här versionen misslyckades, och
-        // ingenting väntar på att avgöras): körningen är spärrad tills robotd:s egen kontroll
-        // gått igenom (se [`Delat::avgor_sjalv`]).
-        let obekraftad = jag_ar_ny
-            && !(b.vantar.exists() || b.aterstalls.exists() || b.bekraftas.exists())
-            && matches!((&byte, &s.lage), (Some(x), ProgramLage::Misslyckad { version, .. }) if *version == x.version);
+        // Är det här en ny version som blev kvar obekräftad när den förra inte gick att lägga
+        // tillbaka? Det står i markeringen (inte i läget, som kan ha skrivits om): då är
+        // körningen spärrad tills robotd:s egen kontroll gått igenom (se [`Delat::avgor_sjalv`]).
+        // En markering för ett annat program (versionen är ersatt) tas bort.
+        let obekraftad = match std::fs::read(obekraftad_fil(&fil)) {
+            Ok(sha) => {
+                let galler = sha256_hex(&inst.korande).is_some_and(|jag| jag.as_bytes() == sha.as_slice());
+                if !galler {
+                    let _ = std::fs::remove_file(obekraftad_fil(&fil));
+                }
+                galler
+            }
+            Err(_) => false,
+        };
         // Uppgifterna om bytet, om det här är den nya versionen som väntar på att bekräftas.
         let mut vantande = None;
         let mut avsluta = false;

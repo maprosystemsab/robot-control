@@ -1524,6 +1524,14 @@ fn en_ny_version_som_robotd_underkanner_blir_inte_korbar_utan_den_forra() {
     assert!(r.starta());
     std::thread::sleep(Duration::from_millis(400));
     assert!(r.u().sparrar_korning(), "spärren ska gälla också efter en omstart");
+    // Också när läget har skrivits om (en sökning skriver "aktuell"): spärren får inte hänga på
+    // det som visas för föraren (säkerhetsgranskningen 2026-12-04).
+    assert_eq!(r.sok(), ProgramLage::Aktuell);
+    assert!(!matches!(ladda(&r.tillstandsfil()).lage, ProgramLage::Misslyckad { .. }));
+    assert!(r.u().sparrar_korning());
+    assert!(r.starta());
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(r.u().sparrar_korning(), "spärren ska gälla efter en omstart också när läget skrivits om");
     // Går kontrollen igenom (config.json rättad) släpps spärren.
     godkand.store(true, Ordering::SeqCst);
     let start = Instant::now();
