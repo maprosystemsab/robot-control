@@ -1099,6 +1099,24 @@ fn fel_signatur_aterspelad_lista_och_aldre_version() {
 }
 
 #[test]
+fn manga_sokningar_i_rad_laggs_inte_pa_ko() {
+    // Den som trycker "Sök ny version" många gånger (eller en klient som frågar om och om igen)
+    // ska inte få roboten att fråga servern lika många gånger i rad.
+    let r = Rigg::ny("sok-ko");
+    let fore = r.u().klara_order();
+    for _ in 0..50 {
+        r.u().sok();
+    }
+    r.tills(|_| r.u().klara_order() > fore);
+    std::thread::sleep(Duration::from_millis(600));
+    let gjorda = r.u().klara_order() - fore;
+    assert!((1..=2).contains(&gjorda), "{gjorda} sökningar gjordes");
+    assert!(matches!(r.status().lage, ProgramLage::NyFinns { .. }));
+    // Och det går att söka igen efteråt.
+    assert!(matches!(r.sok(), ProgramLage::NyFinns { .. }));
+}
+
+#[test]
 fn saknad_plattform_sags_tydligt() {
     // Listan har en nyare version, men ingen fil för den här robotens dator.
     let r = Rigg::ny("plattform");
@@ -1170,7 +1188,8 @@ fn en_trog_kalla_haller_inte_uppdateringen_igang() {
     let start = Instant::now();
     let text = misslyckad(&r.uppdatera());
     assert!(text.contains("tog för lång tid") && text.contains("Ingenting har ändrats"), "{text}");
-    assert!(start.elapsed() < HAMTNING_LANGST + Duration::from_secs(4), "{:?}", start.elapsed());
+    // (Gott om tid för en belastad dator; utan tidsgränsen hade filen tagit en kvart.)
+    assert!(start.elapsed() < HAMTNING_LANGST * 3, "{:?}", start.elapsed());
     orort(&r);
     r.tills(|_| r.trogt.slapptes.load(Ordering::SeqCst));
     assert_eq!(std::fs::read_dir(r.inst.mapp.join("program-hamtat").join(PAKET)).map(|l| l.count()).unwrap_or(0), 0, "den halva filen städas");

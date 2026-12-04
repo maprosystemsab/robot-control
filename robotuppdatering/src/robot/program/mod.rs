@@ -86,7 +86,8 @@ const VANTAN_MARGINAL: Duration = Duration::from_millis(if cfg!(test) { 300 } el
 const FORUTSATTNINGAR_GALLER: Duration = Duration::from_secs(3);
 /// Så länge gäller ett prov av att det går att skriva bredvid programmet och i
 /// tillståndsmappen. Provet skriver en fil, och statusen frågas flera gånger i sekunden hela
-/// tiden robotd går: det ska inte nöta på robotens minneskort. Provet görs alltid om när en
+/// tiden robotd går: det ska inte nöta på robotens minneskort, och det görs aldrig från
+/// huvudloopens tråd (uppdateringens tråd förnyar det). Provet görs alltid om när en
 /// uppdatering börjar.
 const SKRIVPROV_GALLER: Duration = Duration::from_secs(600);
 
@@ -676,6 +677,8 @@ struct Delat {
     slut: AtomicBool,
     forutsattningar: Mutex<Option<(Instant, Vec<String>)>>,
     skrivprov: Mutex<Option<(Instant, Vec<String>)>>,
+    /// En sökning ligger redan i kö: fler läggs inte till.
+    sok_vantar: AtomicBool,
     /// När programmet startade (den nya versionen väntar sedan dess på att bekräftas).
     startad: Instant,
     /// Är tjänsten (`inst.enhet`) verkligen robotens egen? `None` = inte kontrollerat än,
@@ -707,11 +710,20 @@ fn orort(text: String) -> String {
 }
 
 impl Delat {
-    fn steg(&self, version: Version, steg: u8, text: &str, procent: Option<u8>, pa_disk: bool) {
+    /// Ändrar det som står i minnet och ger en kopia av läget att spara. Sparningen görs sedan
+    /// UTANFÖR låset: skrivningen väntar på minneskortet (fsync), och huvudloopen tar samma lås
+    /// vid varje styrkommando (`sparrar_korning`). Bara uppdateringens tråd sparar, så
+    /// ordningen mellan sparningarna är ändå given.
+    fn andra(&self, andra: impl FnOnce(&mut Inre)) -> Sparat {
         let mut i = self.inre.lock().unwrap();
-        i.sparat.lage = ProgramLage::Pagar { version: version.to_string(), steg, steg_antal: STEG_ANTAL, text: text.to_string(), procent };
+        andra(&mut i);
+        i.sparat.clone()
+    }
+
+    fn steg(&self, version: Version, steg: u8, text: &str, procent: Option<u8>, pa_disk: bool) {
+        let s = self.andra(|i| i.sparat.lage = ProgramLage::Pagar { version: version.to_string(), steg, steg_antal: STEG_ANTAL, text: text.to_string(), procent });
         if pa_disk && !self.slut.load(Ordering::SeqCst) {
-            spara_om_det_gar(&self.fil, &i.sparat);
+            spara_om_det_gar(&self.fil, &s);
         }
     }
 
@@ -795,11 +807,18 @@ impl Delat {
             }
             Some((_, mapp)) => Some(mapp),
         };
-        // Går det att skriva där det behövs? Provet skriver en fil, så det görs sällan.
+        // Går det att skriva där det behövs? Provet skriver en fil, så det görs sällan, och bara
+        // när det begärs (`prova_nu`, från uppdateringens tråd, som också förnyar det när det
+        // blivit gammalt). Den som bara frågar efter statusen får det senaste svaret.
         let mut s = self.skrivprov.lock().unwrap();
         let skriv = match &*s {
-            Some((nar, hinder)) if !prova_nu && nar.elapsed() < SKRIVPROV_GALLER => hinder.clone(),
+            Some((_, hinder)) if !prova_nu => hinder.clone(),
+            None if !prova_nu => Vec::new(),
             _ => {
+                // Provet skriver en fil (och väntar på minneskortet): aldrig från huvudloopens
+                // tråd, som frågar efter statusen.
+                #[cfg(test)]
+                assert_eq!(std::thread::current().name(), Some("programuppdatering"), "skrivprovet ska bara göras i uppdateringens tråd");
                 let skrivbar = |mapp: &Path| {
                     let prov = mapp.join(format!(".robotprogram-skrivprov-{}", std::process::id()));
                     let gick = std::fs::create_dir_all(mapp).and_then(|()| std::fs::write(&prov, b"")).is_ok();
@@ -852,6 +871,15 @@ impl Delat {
             self.redo().map_err(|t| h.avbryt(t))?;
         }
         Ok(())
+    }
+
+    /// Förnyar provet av att det går att skriva, när det saknas eller har blivit gammalt.
+    /// Anropas från uppdateringens tråd.
+    fn fornya_skrivprovet(&self) {
+        let gammalt = self.skrivprov.lock().unwrap().as_ref().is_none_or(|(nar, _)| nar.elapsed() >= SKRIVPROV_GALLER);
+        if gammalt && !self.vantar_som_ny.load(Ordering::SeqCst) {
+            self.fasta_hinder_med(true);
+        }
     }
 
     /// Allt som hindrar just nu.
@@ -911,13 +939,14 @@ impl Delat {
             i.erbjudande = None;
         }
         let (lage, erbjudande, datum) = self.sok_inre();
-        let mut i = self.inre.lock().unwrap();
-        i.erbjudande = erbjudande;
-        if let Some(d) = datum {
-            i.sparat.listans_datum = d;
-        }
-        i.sparat.lage = lage;
-        spara_om_det_gar(&self.fil, &i.sparat);
+        let s = self.andra(|i| {
+            i.erbjudande = erbjudande;
+            if let Some(d) = datum {
+                i.sparat.listans_datum = d;
+            }
+            i.sparat.lage = lage;
+        });
+        spara_om_det_gar(&self.fil, &s);
     }
 
     fn sok_inre(&self) -> (ProgramLage, Option<Erbjudande<Version>>, Option<String>) {
@@ -1041,14 +1070,15 @@ impl Delat {
 
     fn uppdatera(&self, onskad: &str) {
         let Some(version) = Version::tolka(onskad) else { return };
-        {
+        let s = {
             let mut i = self.inre.lock().unwrap();
             if i.sparat.lage.pagar() || i.sparat.lage.vantar() {
                 return;
             }
             i.sparat.lage = ProgramLage::Pagar { version: version.to_string(), steg: 1, steg_antal: STEG_ANTAL, text: "Kontrollerar att roboten står still och är redo".into(), procent: None };
-            spara_om_det_gar(&self.fil, &i.sparat);
-        }
+            i.sparat.clone()
+        };
+        spara_om_det_gar(&self.fil, &s);
         pagarfil(&self.inst.rot, true);
         logga(&self.inst.mapp, &format!("{}: uppdateringen till {version} börjar (nu {}).", self.inst.komponent, self.inst.version));
         match self.uppdatera_inre(version) {
@@ -1058,10 +1088,11 @@ impl Delat {
             Err(_) if self.slut.load(Ordering::SeqCst) => {}
             Err(text) => {
                 logga(&self.inst.mapp, &format!("{}: uppdateringen till {version} blev inte av: {text}", self.inst.komponent));
-                let mut i = self.inre.lock().unwrap();
-                i.erbjudande = None;
-                i.sparat.lage = ProgramLage::Misslyckad { version: version.to_string(), text };
-                spara_om_det_gar(&self.fil, &i.sparat);
+                let s = self.andra(|i| {
+                    i.erbjudande = None;
+                    i.sparat.lage = ProgramLage::Misslyckad { version: version.to_string(), text };
+                });
+                spara_om_det_gar(&self.fil, &s);
                 pagarfil(&self.inst.rot, false);
             }
         }
@@ -1109,12 +1140,8 @@ impl Delat {
         //    och övervakaren igång. Först därefter rörs programmet.
         let bild = self.redo().inspect_err(|_| stada())?;
         // Läget ska gå att skriva: efter bytet ska utfallet kunna sägas där.
-        let sparat = {
-            let mut i = self.inre.lock().unwrap();
-            i.sparat.lage = ProgramLage::Pagar { version: version.to_string(), steg: 5, steg_antal: STEG_ANTAL, text: "Sparar den förra versionen och startar övervakningen".into(), procent: None };
-            spara(&self.fil, &i.sparat)
-        };
-        if let Err(t) = sparat {
+        let s = self.andra(|i| i.sparat.lage = ProgramLage::Pagar { version: version.to_string(), steg: 5, steg_antal: STEG_ANTAL, text: "Sparar den förra versionen och startar övervakningen".into(), procent: None });
+        if let Err(t) = spara(&self.fil, &s) {
             stada();
             return Err(orort(format!("Tillståndet gick inte att spara ({t}).")));
         }
@@ -1220,12 +1247,11 @@ impl Delat {
             let _ = std::fs::write(inst.mapp.join("prov-dog"), b"");
             return Ok(Slut::Dog);
         }
-        {
-            let mut i = self.inre.lock().unwrap();
+        let s = self.andra(|i| {
             i.erbjudande = None;
             i.sparat.lage = ProgramLage::Vantar { version: version.to_string(), fran: inst.version.clone(), text: "Den nya versionen ligger på plats. Roboten startar om sitt program.".into() };
-            spara_om_det_gar(&self.fil, &i.sparat);
-        }
+        });
+        spara_om_det_gar(&self.fil, &s);
         stada();
         self.avsluta.store(true, Ordering::SeqCst);
         Ok(Slut::Bytt)
@@ -1475,6 +1501,7 @@ impl Programuppdaterare {
             slut: AtomicBool::new(false),
             forutsattningar: Mutex::new(None),
             skrivprov: Mutex::new(None),
+            sok_vantar: AtomicBool::new(false),
             startad: Instant::now(),
             tjanst: Mutex::new(None),
         });
@@ -1488,10 +1515,15 @@ impl Programuppdaterare {
                     d.kontrollera_tjansten();
                 }
                 loop {
+                    d.fornya_skrivprovet();
                     match rx.recv_timeout(VARV) {
                         Ok(order) => {
                             match order {
-                                Order::Sok => d.sok(),
+                                Order::Sok => {
+                                    // Härifrån får nästa sökning läggas i kö (den ser en nyare lista).
+                                    d.sok_vantar.store(false, Ordering::SeqCst);
+                                    d.sok()
+                                }
                                 Order::Uppdatera(version) => d.uppdatera(&version),
                             }
                             d.inre.lock().unwrap().klara += 1;
@@ -1569,8 +1601,13 @@ impl Programuppdaterare {
         }
     }
 
+    /// Söker efter en ny version (i uppdateringens tråd). Ligger en sökning redan i kö läggs
+    /// ingen till: den som frågar många gånger i rad får ett svar, inte en lång rad frågor
+    /// till servern.
     pub fn sok(&self) {
-        let _ = self.tx.send(Order::Sok);
+        if !self.delat.sok_vantar.swap(true, Ordering::SeqCst) && self.tx.send(Order::Sok).is_err() {
+            self.delat.sok_vantar.store(false, Ordering::SeqCst);
+        }
     }
 
     /// Börjar uppdateringen till `version`. `Err` = den började inte, med orsaken.
