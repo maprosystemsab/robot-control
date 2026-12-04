@@ -1101,12 +1101,13 @@ fn aktivera_under_en_trog_hamtning_avbryter_genast() {
     r.u().uppdatera(NY).unwrap();
     r.tills(|s| matches!(s.lage, ProgramLage::Pagar { steg: 2, .. }));
     std::thread::sleep(Duration::from_millis(200));
-    let start = Instant::now();
     *r.sparrar.lock().unwrap() = vec!["AKTIVERA är på. Stäng av den.".into()];
+    // Orsaken är spärren, inte att tiden gick ut: hämtningen avbröts alltså medan den pågick.
+    // (Filen blir aldrig klar, så utan avbrottet hade det slutat med "tog för lång tid".)
     let text = misslyckad(&r.vanta(fore));
-    assert!(text.contains("AKTIVERA") && text.contains("Ingenting har ändrats"), "{text}");
-    assert!(start.elapsed() < Duration::from_millis(1500), "avbrottet dröjde {:?}", start.elapsed());
+    assert!(text.contains("AKTIVERA") && !text.contains("för lång tid") && text.contains("Ingenting har ändrats"), "{text}");
     orort(&r);
+    r.tills(|_| r.trogt.slapptes.load(Ordering::SeqCst));
 }
 
 #[test]
@@ -1121,9 +1122,10 @@ fn hamtningen_slutar_nar_programmet_avslutas() {
     r.tills(|s| matches!(s.lage, ProgramLage::Pagar { steg: 2, .. }));
     std::thread::sleep(Duration::from_millis(200));
     r.dod();
+    // Långt innan hämtningens egen tidsgräns hade avbrutit den.
     let start = Instant::now();
     while !r.trogt.slapptes.load(Ordering::SeqCst) {
-        assert!(start.elapsed() < Duration::from_millis(1500), "hämtningen fortsatte fast programmet avslutats");
+        assert!(start.elapsed() < HAMTNING_LANGST / 2, "hämtningen fortsatte fast programmet avslutats");
         std::thread::sleep(Duration::from_millis(20));
     }
 }

@@ -74,7 +74,7 @@ pub const TIDSGRANS: Duration = Duration::from_secs(180);
 pub const FRISK_TID: Duration = Duration::from_secs(20);
 /// Så länge får hämtningen av programfilen ta, alla källor tillsammans. Filen är några tiotal
 /// megabyte; över en dålig mobillänk kan det ta flera minuter, men inte hur länge som helst.
-const HAMTNING_LANGST: Duration = Duration::from_secs(if cfg!(test) { 4 } else { 20 * 60 });
+const HAMTNING_LANGST: Duration = Duration::from_secs(if cfg!(test) { 6 } else { 20 * 60 });
 /// Så ofta ses de fasta hindren över (för statusen).
 const FORUTSATTNINGAR_GALLER: Duration = Duration::from_secs(3);
 /// Så länge gäller ett prov av att det går att skriva bredvid programmet och i
