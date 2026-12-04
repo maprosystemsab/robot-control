@@ -486,6 +486,9 @@ async fn main() {
                 }
             }
             Some(req) = server.incoming_requests.recv() => {
+                // Medan robotens program byts, och tills den nya versionen är kontrollerad, görs
+                // ingenting som rör styrkortet eller sparar inställningar (se robotprogram.rs).
+                let Some(req) = robotprogram::sparra_under_bytet(req, program.sparrar_korning()) else { continue };
                 match req {
                     RobotRequest::Firmware { kommando, respond_to } => {
                         use relay_protocol::firmware::FirmwareKommando;

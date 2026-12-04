@@ -16,6 +16,8 @@ use robotuppdatering::robot::program::{Egenkontroll, Installning, Programuppdate
 use serde::{Deserialize, Serialize};
 
 use crate::firmware::{FirmwareConfig, Lage, VERSION};
+use crate::server::RobotRequest;
+use relay_protocol::RobotMessage;
 
 /// Den här robotd:s paket i uppdateringslistan (robotar med SentinAnt Lite).
 pub const PAKET: &str = robotuppdatering::program::PAKET_LITE;
@@ -159,9 +161,89 @@ pub fn sparrar(l: &Lage, firmware: Option<&FirmwareStatus>) -> Vec<String> {
     s
 }
 
+/// Medan robotens program byts (robotd ska strax avslutas) och tills den nya versionen är
+/// kontrollerad (övervakaren kan döda den när som helst) görs ingenting som skriver till
+/// styrkortet, snurrar en motor eller sparar inställningar. `sparrat` är
+/// `Programuppdaterare::sparrar_korning`. En förfrågan som inte görs besvaras här med
+/// [`TEXT_PROGRAM_BYTS`](relay_protocol::firmware::TEXT_PROGRAM_BYTS) och ger `None`; allt
+/// annat ges tillbaka och görs som vanligt (det som bara läser, och uppdateringarna själva).
+pub fn sparra_under_bytet(req: RobotRequest, sparrat: bool) -> Option<RobotRequest> {
+    if !sparrat {
+        return Some(req);
+    }
+    let text = || relay_protocol::firmware::TEXT_PROGRAM_BYTS.to_string();
+    let (till, svar) = match req {
+        RobotRequest::WriteActuators { respond_to, .. } => (respond_to, RobotMessage::ActuatorError(text())),
+        RobotRequest::TestSpinVesc { can_id, respond_to } => (respond_to, RobotMessage::VescTestSpin { can_id, ok: false, message: text() }),
+        // Skanningen pingar VESC:arna genom styrkortet. Den tomma listan gör att Inställningar
+        // inte står kvar i "Skannar...".
+        RobotRequest::ScanVescBus { respond_to } => {
+            let _ = respond_to.try_send(RobotMessage::ProgramSvar { ok: false, text: text() });
+            (respond_to, RobotMessage::VescBusResult(Vec::new()))
+        }
+        // config.json skrivs om på plats: det ska inte hända när programmet kan dödas mitt i.
+        RobotRequest::SaveVescProfile { respond_to, .. } => (respond_to, RobotMessage::ProgramSvar { ok: false, text: text() }),
+        // Har inget svar: den görs bara inte.
+        RobotRequest::SetAutocenter { .. } => return None,
+        req @ (RobotRequest::ReadActuators { .. } | RobotRequest::ListDriveLogs { .. } | RobotRequest::GetDriveLog { .. } | RobotRequest::Firmware { .. } | RobotRequest::Program { .. }) => return Some(req),
+    };
+    let _ = till.try_send(svar);
+    None
+}
+
 #[cfg(test)]
 mod tester {
     use super::*;
+
+    /// Granskningen 2026-12-04 (fynd 5): ingenting vägrades under bytet. Provsnurr, skrivning
+    /// av aktuatorer m.m. kunde komma sekunderna runt omstarten.
+    #[test]
+    fn under_bytet_gors_inget_som_ror_styrkortet_eller_sparar_nagot() {
+        use relay_protocol::firmware::TEXT_PROGRAM_BYTS;
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<RobotMessage>(8);
+        let t = || tx.clone();
+        type Gor<'a> = Box<dyn Fn() -> RobotRequest + 'a>;
+        let vagras: Vec<(&str, Gor)> = vec![
+            ("provsnurr", Box::new(|| RobotRequest::TestSpinVesc { can_id: 28, respond_to: t() })),
+            ("skriva aktuatorer", Box::new(|| RobotRequest::WriteActuators { config: Default::default(), respond_to: t() })),
+            ("VESC-skanning", Box::new(|| RobotRequest::ScanVescBus { respond_to: t() })),
+            ("spara VESC-profilen", Box::new(|| RobotRequest::SaveVescProfile { profile: relay_protocol::VescProfileMsg { roller: Default::default() }, respond_to: t() })),
+        ];
+        for (namn, gor) in &vagras {
+            // Utan spärr görs allt som vanligt, och ingenting svaras härifrån.
+            assert!(sparra_under_bytet(gor(), false).is_some(), "{namn}");
+            assert!(rx.try_recv().is_err(), "{namn}");
+            // Under bytet: görs inte, och föraren får veta varför.
+            assert!(sparra_under_bytet(gor(), true).is_none(), "{namn} ska inte göras medan programmet byts");
+            let text = match rx.try_recv() {
+                Ok(RobotMessage::VescTestSpin { can_id: 28, ok: false, message }) => message,
+                Ok(RobotMessage::ActuatorError(text)) | Ok(RobotMessage::ProgramSvar { ok: false, text }) => text,
+                annat => panic!("{namn}: {annat:?}"),
+            };
+            assert_eq!(text, TEXT_PROGRAM_BYTS, "{namn}");
+            while rx.try_recv().is_ok() {}
+        }
+        // Skanningen får också en tom lista, så att Inställningar inte står kvar i "Skannar...".
+        assert!(sparra_under_bytet(RobotRequest::ScanVescBus { respond_to: t() }, true).is_none());
+        assert!(matches!(rx.try_recv(), Ok(RobotMessage::ProgramSvar { ok: false, .. })));
+        assert!(matches!(rx.try_recv(), Ok(RobotMessage::VescBusResult(l)) if l.is_empty()));
+        // Autocentreringen har inget svar: den görs bara inte.
+        assert!(sparra_under_bytet(RobotRequest::SetAutocenter { on: true }, true).is_none());
+        assert!(sparra_under_bytet(RobotRequest::SetAutocenter { on: true }, false).is_some());
+        assert!(rx.try_recv().is_err());
+        // Det som bara läser, och uppdateringarna själva, går alltid igenom.
+        let gar_igenom: Vec<(&str, Gor)> = vec![
+            ("läsa aktuatorer", Box::new(|| RobotRequest::ReadActuators { respond_to: t() })),
+            ("körloggarna", Box::new(|| RobotRequest::ListDriveLogs { respond_to: t() })),
+            ("en körlogg", Box::new(|| RobotRequest::GetDriveLog { name: "a.csv".into(), respond_to: t() })),
+            ("söka nytt program", Box::new(|| RobotRequest::Program { kommando: relay_protocol::firmware::ProgramKommando::Sok, respond_to: t() })),
+            ("söka ny firmware", Box::new(|| RobotRequest::Firmware { kommando: relay_protocol::firmware::FirmwareKommando::Sok, respond_to: t() })),
+        ];
+        for (namn, gor) in &gar_igenom {
+            assert!(sparra_under_bytet(gor(), true).is_some(), "{namn} ska gå igenom också under bytet");
+            assert!(rx.try_recv().is_err(), "{namn}");
+        }
+    }
 
     /// En låtsad styrport som tar emot anslutningen och `Connect`, och svarar med `svar`.
     async fn latsasport(svar: relay_protocol::RobotMessage) -> String {
