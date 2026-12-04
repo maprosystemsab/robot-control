@@ -1498,3 +1498,46 @@ fn statusen_vantar_inte_pa_skrivprovet() {
     r.tills(|_| r.u().delat.skrivprov.lock().unwrap().is_some());
     assert!(r.status().sparrar.is_empty());
 }
+
+#[test]
+fn en_ny_version_som_robotd_underkanner_blir_inte_korbar_utan_den_forra() {
+    // Granskningen 2026-12-04b (fynd 7): finns den sparade förra versionen inte kvar avgör den
+    // nya versionen själv, och då släpptes körspärren fast versionen aldrig blivit godkänd. På
+    // Lite underkänns en version som inte kunde läsa config.json: den kör på standardvärden och
+    // blev körbar så. Säger robotd:s egen kontroll nej ska körningen förbli spärrad, också
+    // efter en omstart, tills kontrollen går igenom.
+    let godkand = Arc::new(AtomicBool::new(false));
+    let g = godkand.clone();
+    let mut r = Rigg::med("underkand-utan-gammal", move |i| {
+        i.tidsgrans = Duration::from_secs(1);
+        i.egenkontroll = Some(Egenkontroll::ny(move || if g.load(Ordering::SeqCst) { Ok(()) } else { Err("config.json gick inte att tolka".into()) }));
+    });
+    r.byt_in();
+    std::fs::remove_file(r.gammal()).unwrap();
+    assert!(r.starta());
+    r.tills(|s| !s.lage.vantar());
+    let text = misslyckad(&r.status().lage);
+    assert!(text.contains("gick inte att lägga tillbaka") && text.contains("spärrad") && text.contains("config.json"), "{text}");
+    assert_eq!(r.pa_plats(), NY);
+    assert!(r.u().sparrar_korning(), "en version som robotd själv underkänner ska inte bli körbar");
+    // Efter en omstart av programmet (eller roboten) gäller det fortfarande.
+    assert!(r.starta());
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(r.u().sparrar_korning(), "spärren ska gälla också efter en omstart");
+    // Går kontrollen igenom (config.json rättad) släpps spärren.
+    godkand.store(true, Ordering::SeqCst);
+    let start = Instant::now();
+    while r.u().sparrar_korning() {
+        assert!(start.elapsed() < Duration::from_secs(10), "spärren släpptes aldrig");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    // En version som bara inte blev frisk (huvudloopen gick inte), men som robotd inte
+    // underkänner, blir körbar som förut när det inte går att gå tillbaka.
+    let mut r = Rigg::med("ofrisk-utan-gammal", |i| i.tidsgrans = Duration::from_secs(1));
+    r.byt_in();
+    std::fs::remove_file(r.gammal()).unwrap();
+    r.frisk.store(false, Ordering::SeqCst);
+    assert!(r.starta());
+    r.tills(|s| !s.lage.vantar());
+    assert!(!r.u().sparrar_korning());
+}

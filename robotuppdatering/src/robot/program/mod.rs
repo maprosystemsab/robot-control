@@ -702,6 +702,11 @@ struct Delat {
     /// Är tjänsten (`inst.enhet`) verkligen robotens egen? `None` = inte kontrollerat än,
     /// `Some(Err)` = nej, med orsaken. Se [`Delat::kontrollera_tjansten`].
     tjanst: Mutex<Option<Result<(), String>>>,
+    /// Det här är en ny version som aldrig bekräftades, och den förra gick inte att lägga
+    /// tillbaka. robotd:s egen kontroll görs då om hela tiden (se [`Delat::bevaka`]).
+    obekraftad: AtomicBool,
+    /// robotd:s egen kontroll underkänner den obekräftade versionen: körningen är spärrad.
+    underkand: AtomicBool,
 }
 
 /// Uppdateringen av robotens eget program. Skapas en gång av robotd.
@@ -1387,6 +1392,23 @@ impl Delat {
         byte.overvakare().avrusta();
         // Ligger den förra versionen på plats ska det här programmet inte köra vidare.
         let tillbaka = sha256_hex(&byte.mal).as_deref() == Some(byte.gammal_sha256.as_str());
+        if !tillbaka {
+            // Den nya versionen blir kvar utan att ha bekräftats (granskningen 2026-12-04b,
+            // fynd 7). Underkänner robotd:s egen kontroll den (på Lite t.ex. en config.json som
+            // inte gick att läsa, så att den kör på standardvärden) förblir körningen spärrad
+            // tills kontrollen går igenom; annars blir den körbar som förut.
+            self.obekraftad.store(true, Ordering::SeqCst);
+            let fel = self.inre.lock().unwrap().egen.clone().and_then(|(_, fel)| fel);
+            if let Some(fel) = fel {
+                self.underkand.store(true, Ordering::SeqCst);
+                let mut s = ladda(&self.fil);
+                if let ProgramLage::Misslyckad { text, .. } = &mut s.lage {
+                    text.push_str(&format!(" Robotens egen kontroll underkänner den ({fel}), så körningen är spärrad tills kontrollen går igenom."));
+                }
+                spara_om_det_gar(&self.fil, &s);
+                logga(&self.inst.mapp, &format!("{}: version {} är inte bekräftad och robotens egen kontroll underkänner den ({fel}): körningen är spärrad.", self.inst.komponent, byte.version));
+            }
+        }
         self.inre.lock().unwrap().sparat = ladda(&self.fil);
         self.vantar_som_ny.store(false, Ordering::SeqCst);
         if tillbaka {
@@ -1398,6 +1420,12 @@ impl Delat {
     /// nog skriver den "klar". Har övervakaren redan tagit över gör den ingenting mer.
     fn bevaka(&self) {
         if !self.vantar_som_ny.load(Ordering::SeqCst) {
+            // En obekräftad version som blev kvar: körningen är spärrad så länge robotd:s egen
+            // kontroll underkänner den (se [`Self::avgor_sjalv`]).
+            if self.obekraftad.load(Ordering::SeqCst) {
+                let godkand = self.egenkontrollen_godkand();
+                self.underkand.store(!godkand, Ordering::SeqCst);
+            }
             return;
         }
         let b = Biljett::vid(&self.fil);
@@ -1481,6 +1509,13 @@ impl Programuppdaterare {
                 None
             }
         };
+        // Den nya versionen, som blev kvar obekräftad när den förra inte gick att lägga tillbaka
+        // (läget säger att uppdateringen till just den här versionen misslyckades, och
+        // ingenting väntar på att avgöras): körningen är spärrad tills robotd:s egen kontroll
+        // gått igenom (se [`Delat::avgor_sjalv`]).
+        let obekraftad = jag_ar_ny
+            && !(b.vantar.exists() || b.aterstalls.exists() || b.bekraftas.exists())
+            && matches!((&byte, &s.lage), (Some(x), ProgramLage::Misslyckad { version, .. }) if *version == x.version);
         // Uppgifterna om bytet, om det här är den nya versionen som väntar på att bekräftas.
         let mut vantande = None;
         let mut avsluta = false;
@@ -1565,6 +1600,8 @@ impl Programuppdaterare {
             sok_vantar: AtomicBool::new(false),
             startad: Instant::now(),
             tjanst: Mutex::new(None),
+            obekraftad: AtomicBool::new(obekraftad),
+            underkand: AtomicBool::new(obekraftad),
         });
         let (tx, rx) = mpsc::channel();
         let d = delat.clone();
@@ -1621,8 +1658,10 @@ impl Programuppdaterare {
 
     /// Ska robotd vägra aktivering och uppdrag? Från att bytet förbereds tills den nya
     /// versionen är bekräftad: programmet ska strax avslutas, eller är inte kontrollerat än.
+    /// Också en ny version som blev kvar utan att ha bekräftats, så länge robotd:s egen kontroll
+    /// underkänner den.
     pub fn sparrar_korning(&self) -> bool {
-        if self.delat.avsluta.load(Ordering::SeqCst) {
+        if self.delat.avsluta.load(Ordering::SeqCst) || self.delat.underkand.load(Ordering::SeqCst) {
             return true;
         }
         let i = self.delat.inre.lock().unwrap();
