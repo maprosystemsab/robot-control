@@ -122,6 +122,10 @@ pub struct SettingsView {
     firmware: crate::firmware::FirmwareVy,
     /// Robotens nej på en begäran om firmwaren.
     firmware_msg: Option<String>,
+    /// Robotens eget program: sök ny version och uppdatera.
+    program: crate::robotprogram::ProgramVy,
+    /// Robotens nej på en begäran om robotens program.
+    program_msg: Option<String>,
 }
 
 impl SettingsView {
@@ -141,6 +145,8 @@ impl SettingsView {
             spin_msg: None,
             firmware: Default::default(),
             firmware_msg: None,
+            program: Default::default(),
+            program_msg: None,
         }
     }
 
@@ -159,6 +165,9 @@ impl SettingsView {
         }
         if let Some((_, text)) = net.firmware_reply.take() {
             self.firmware_msg = Some(text);
+        }
+        if let Some((_, text)) = net.program_reply.take() {
+            self.program_msg = Some(text);
         }
         if let Some((_, ok, msg)) = net.test_spin_reply.take() {
             self.spin_busy = false;
@@ -253,6 +262,17 @@ impl SettingsView {
                         net.firmware(kommando);
                     }
                     if let Some(text) = &self.firmware_msg {
+                        ui.colored_label(egui::Color32::from_rgb(230, 80, 80), text);
+                    }
+                    // Robotens eget program (robotd), på samma sätt.
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+                    if let Some(kommando) = self.program.draw(ui, s.program.as_ref(), forare) {
+                        self.program_msg = None;
+                        net.program(kommando);
+                    }
+                    if let Some(text) = &self.program_msg {
                         ui.colored_label(egui::Color32::from_rgb(230, 80, 80), text);
                     }
                     if !farsk {

@@ -72,6 +72,11 @@ pub enum ClientMessage {
     /// `RobotMessage::FirmwareSvar`. Skickas bara till en robotd som har fältet i sin status
     /// (äldre robotd känner inte till meddelandet).
     Firmware(firmware::FirmwareKommando),
+    /// Robotens eget program (robotd): sök ny version, uppdatera. Bara föraren. Roboten hämtar
+    /// och kontrollerar allt själv; läget kommer i `StatusUpdate::program`, ett nej som
+    /// `RobotMessage::ProgramSvar`. Skickas bara till en robotd som har fältet i sin status
+    /// (äldre robotd känner inte till meddelandet).
+    Program(firmware::ProgramKommando),
 }
 
 /// Firmwareuppdateringens meddelanden (gemensamma med SentinAnt, se `robotuppdatering`).
@@ -106,6 +111,9 @@ pub enum RobotMessage {
     VescTestSpin { can_id: u8, ok: bool, message: String },
     /// Svar på `ClientMessage::Firmware` när roboten inte gör det som begärdes, med orsaken.
     FirmwareSvar { ok: bool, text: String },
+    /// Svar på `ClientMessage::Program` när roboten inte gör det som begärdes, med orsaken.
+    /// Skickas bara som svar på det meddelandet, alltså bara till klienter som känner till det.
+    ProgramSvar { ok: bool, text: String },
 }
 
 /// En aktuator på styrkortet: vilken motor som styrs av vilken aktivitet.
@@ -246,13 +254,17 @@ pub struct StatusUpdate {
     /// Vad lidarn ser, ovanifrån. `None` = ingen lidar (eller den svarar inte).
     #[serde(default)]
     pub lidar_vy: Option<LidarVy>,
-    /// Robotd vägrar köra just nu, med orsaken (styrkortet uppdateras). `None` = ingen spärr.
+    /// Robotd vägrar köra just nu, med orsaken (styrkortet eller robotens program uppdateras). `None` = ingen spärr.
     #[serde(default)]
     pub kor_sparr: Option<String>,
     /// Styrkortets firmware och uppdateringen av den. `None` = robotd kan inte uppdatera
     /// kortet härifrån (äldre robotd).
     #[serde(default)]
     pub firmware: Option<firmware::FirmwareStatus>,
+    /// Robotens eget program (robotd) och uppdateringen av det. `None` = robotd kan inte
+    /// uppdatera sig själv härifrån (äldre robotd).
+    #[serde(default)]
+    pub program: Option<firmware::ProgramStatus>,
 }
 
 /// Lidarns vy ovanifrån i robotens koordinater (x framåt, y åt vänster, meter).

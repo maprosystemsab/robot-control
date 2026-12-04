@@ -68,6 +68,8 @@ pub enum RobotRequest {
     SetAutocenter { on: bool },
     /// Styrkortets firmware: sök, uppdatera, återställ. Bara förare.
     Firmware { kommando: relay_protocol::firmware::FirmwareKommando, respond_to: mpsc::Sender<RobotMessage> },
+    /// Robotens eget program: sök ny version, uppdatera. Bara förare.
+    Program { kommando: relay_protocol::firmware::ProgramKommando, respond_to: mpsc::Sender<RobotMessage> },
 }
 
 pub struct ServerHandles {
@@ -373,6 +375,12 @@ async fn handle_socket(
                             }
                             Ok(ClientMessage::Firmware(_)) => {
                                 let _ = out_tx.send(RobotMessage::FirmwareSvar { ok: false, text: "Bara den som kör roboten kan uppdatera styrkortet.".into() }).await;
+                            }
+                            Ok(ClientMessage::Program(kommando)) if is_driver => {
+                                let _ = state.request_tx.send(RobotRequest::Program { kommando, respond_to: out_tx.clone() }).await;
+                            }
+                            Ok(ClientMessage::Program(_)) => {
+                                let _ = out_tx.send(RobotMessage::ProgramSvar { ok: false, text: "Bara den som kör roboten kan uppdatera robotens program.".into() }).await;
                             }
                             Ok(ClientMessage::ListDriveLogs) => {
                                 let _ = state.request_tx.send(RobotRequest::ListDriveLogs {

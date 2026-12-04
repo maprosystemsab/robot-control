@@ -57,6 +57,17 @@ impl Kortet for Lats {
     }
 }
 
+/// Provets mapp tas bort när provet gått igenom (den ligger kvar efter ett prov som fallit,
+/// för felsökningen). Varje rigg har en eller två megabyte (kortets flashminne som fil), och
+/// proven körs ofta: utan städningen fylldes /tmp med flera gigabyte (sett 2026-12-04).
+impl Drop for Rigg {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            let _ = std::fs::remove_dir_all(&self.d);
+        }
+    }
+}
+
 struct Rigg {
     d: PathBuf,
     filer: Filer,
@@ -231,7 +242,9 @@ fn hela_varvet() {
     let fore = r.u.klara_order();
     r.u.uppdatera("30.33").unwrap();
     r.tills(|s| s.lage.pagar());
-    assert!(r.d.join("rot").join(PAGARFIL).exists());
+    // Filen läggs strax efter att läget blivit "pågår": vänta in den (provet föll annars
+    // någon gång av tjugo när datorn var belastad).
+    r.tills(|_| r.d.join("rot").join(PAGARFIL).exists());
     assert!(r.u.pagar() && r.u.uppdatera("30.33").is_err());
     assert_eq!(r.vanta(fore), FirmwareLage::Klar { version: "30.33".into(), fran: "30.32".into(), anmarkningar: vec![] });
     assert!(!r.d.join("rot").join(PAGARFIL).exists());

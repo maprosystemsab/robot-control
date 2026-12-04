@@ -1,4 +1,5 @@
-//! Det klienten och robotd säger till varandra om styrkortets firmware.
+//! Det klienten och robotd säger till varandra om styrkortets firmware och om robotens eget
+//! program (robotd).
 //!
 //! Klienten skickar bara ett [`FirmwareKommando`]. Allt innehåll (vilken version som
 //! finns, filen, kontrollsumman) hämtar och kontrollerar roboten själv. robotd skickar
@@ -98,6 +99,118 @@ impl FirmwareLage {
 /// Texten robotd svarar med när någon försöker köra medan styrkortet uppdateras.
 pub const TEXT_UPPDATERING_PAGAR: &str = "Styrkortet uppdateras. Roboten går inte att köra förrän det är klart.";
 
+// ---------------------------------------------------------------------------------------
+// Robotens eget program (robotd)
+// ---------------------------------------------------------------------------------------
+
+/// Från klienten (bara den som har kontrollen över roboten): uppdateringen av robotens
+/// eget program. Roboten hämtar och kontrollerar allt själv, som för firmwaren.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ProgramKommando {
+    /// Fråga servern om det finns en nyare version av robotens program.
+    Sok,
+    /// Uppdatera till `version`. Den ska vara den version roboten själv erbjöd.
+    Uppdatera { version: String },
+}
+
+/// Läget för robotens eget program. Texterna är färdiga att visa.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct ProgramStatus {
+    /// Versionen som kör nu, t.ex. "0.1.0+202612031200".
+    #[serde(default)]
+    pub version: String,
+    /// Versionen saknar byggnummer (programmet är byggt på roboten utan git): den går inte
+    /// att jämföra, och räknas som äldre än allt som finns på servern.
+    #[serde(default)]
+    pub version_okand: bool,
+    /// Robotens plattform ("linux-aarch64"). `None` = det finns inga färdiga program för den.
+    #[serde(default)]
+    pub plattform: Option<String>,
+    #[serde(default)]
+    pub lage: ProgramLage,
+    /// Det som hindrar en uppdatering just nu. Tom = fritt.
+    #[serde(default)]
+    pub sparrar: Vec<String>,
+    /// Dagen serverns lista gjordes (ÅÅÅÅ-MM-DD), tom om ingen lista lästs.
+    #[serde(default)]
+    pub listans_datum: String,
+    /// robotd är ett provbygge som godkänner provnyckeln. Ska aldrig synas på en riktig robot.
+    #[serde(default)]
+    pub provbygge: bool,
+    /// En version som roboten har provat och gått tillbaka från (den fungerade inte här).
+    #[serde(default)]
+    pub avvisad: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub enum ProgramLage {
+    /// Ingen har sökt sedan robotd startade.
+    #[default]
+    Vilar,
+    Soker,
+    /// Roboten har den senaste versionen som finns för den.
+    Aktuell,
+    NyFinns {
+        version: String,
+        #[serde(default)]
+        nyheter: String,
+    },
+    /// Det går inte att söka eller uppdatera, med orsaken.
+    Hinder { text: String },
+    /// Uppdateringen pågår (hämtning, kontroll, byte). `steg` av `steg_antal` (från 1).
+    Pagar {
+        version: String,
+        steg: u8,
+        steg_antal: u8,
+        text: String,
+        #[serde(default)]
+        procent: Option<u8>,
+    },
+    /// Den nya versionen ligger på plats. Roboten startar om, eller har startat om och
+    /// kontrollerar att den nya versionen fungerar. Bekräftas den inte går roboten tillbaka.
+    Vantar {
+        version: String,
+        /// Versionen före.
+        #[serde(default)]
+        fran: String,
+        #[serde(default)]
+        text: String,
+    },
+    /// Den nya versionen kör och har bekräftat att den fungerar.
+    Klar {
+        version: String,
+        #[serde(default)]
+        fran: String,
+    },
+    /// Uppdateringen blev inte av. Programmet är detsamma som före, om inte texten säger annat.
+    Misslyckad { version: String, text: String },
+    /// Den nya versionen fungerade inte: roboten kör den förra versionen igen.
+    GickTillbaka {
+        version: String,
+        /// Versionen som kör igen.
+        #[serde(default)]
+        fran: String,
+        #[serde(default)]
+        text: String,
+    },
+}
+
+impl ProgramLage {
+    /// Hämtning, kontroll eller byte pågår.
+    pub fn pagar(&self) -> bool {
+        matches!(self, ProgramLage::Pagar { .. })
+    }
+
+    /// Den nya versionen väntar på att bekräftas.
+    pub fn vantar(&self) -> bool {
+        matches!(self, ProgramLage::Vantar { .. })
+    }
+}
+
+/// Texten robotd svarar med när någon försöker köra medan robotens program byts eller den
+/// nya versionen kontrolleras.
+pub const TEXT_PROGRAM_BYTS: &str = "Robotens program uppdateras. Roboten går inte att köra förrän den nya versionen är kontrollerad.";
+
 #[cfg(test)]
 mod tester {
     use super::*;
@@ -111,5 +224,20 @@ mod tester {
         let k: FirmwareKommando = serde_json::from_str(r#"{"Uppdatera":{"version":"30.33"}}"#).unwrap();
         assert_eq!(k, FirmwareKommando::Uppdatera { version: "30.33".into() });
         assert_eq!(serde_json::to_string(&FirmwareKommando::Sok).unwrap(), "\"Sok\"");
+    }
+
+    #[test]
+    fn programmets_meddelanden_tal_aldre_och_nyare_motparter() {
+        let s: ProgramStatus = serde_json::from_str("{}").unwrap();
+        assert_eq!(s, ProgramStatus::default());
+        // Fält som en nyare robot lägger till hoppas över, och fält som saknas får sina standardvärden.
+        let s: ProgramStatus = serde_json::from_str(r#"{"version":"0.1.0+202612031200","nagot_nytt":7,"lage":{"GickTillbaka":{"version":"0.1.0+202612040000"}}}"#).unwrap();
+        assert_eq!(s.lage, ProgramLage::GickTillbaka { version: "0.1.0+202612040000".into(), fran: String::new(), text: String::new() });
+        assert!(!s.version_okand && s.avvisad.is_none());
+        let k: ProgramKommando = serde_json::from_str(r#"{"Uppdatera":{"version":"0.1.0+202612040000"}}"#).unwrap();
+        assert_eq!(k, ProgramKommando::Uppdatera { version: "0.1.0+202612040000".into() });
+        assert_eq!(serde_json::to_string(&ProgramKommando::Sok).unwrap(), "\"Sok\"");
+        assert!(ProgramLage::Vantar { version: "1.0.0".into(), fran: String::new(), text: String::new() }.vantar());
+        assert!(!ProgramLage::Klar { version: "1.0.0".into(), fran: String::new() }.pagar());
     }
 }

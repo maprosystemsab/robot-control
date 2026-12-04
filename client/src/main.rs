@@ -21,6 +21,7 @@ mod video;
 mod guide;
 mod lidarvy;
 mod robotnamn;
+mod robotprogram;
 mod karta;
 mod uppdatering;
 mod version;

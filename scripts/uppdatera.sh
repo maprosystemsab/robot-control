@@ -104,7 +104,12 @@ else
     echo -e "${YELLOW}Hittar ingen rise_sdvp-klon (RControlStation) — skickar robot-controls kopia av firmwaren.${NC}"
   fi
   if [ "$SKICKAT" -eq 1 ]; then
-    if "${SSH[@]}" -t "$PI" "cd robot-control && bash scripts/uppdatera_pi.sh"; then
+    # Koden skickas utan .git, så bygget på roboten vet inte sin version: den räknas här (tiden
+    # för senaste commit, som i robotd/build.rs) och skickas med, så att robotd uppger en
+    # riktig version (uppdateringen av robotens program från SentinAnt Lite jämför versioner).
+    BYGGE="$(TZ=UTC git log -1 --format=%cd --date=format-local:%Y%m%d%H%M 2>/dev/null || true)"
+    [[ "$BYGGE" =~ ^[0-9]{12}$ ]] || BYGGE=""
+    if "${SSH[@]}" -t "$PI" "cd robot-control && ROBOTD_BYGGE=$BYGGE bash scripts/uppdatera_pi.sh"; then
       RESULTAT+=("Roboten: Car_Client, robotd och styrkortet uppdaterade")
     else
       RESULTAT+=("Roboten: FEL, se ovan")
