@@ -107,15 +107,37 @@ impl Overvakare {
     }
 
     /// Det `systemctl show -p … ENHET` svarar, som par av namn och värde. En egenskap som
-    /// systemd inte känner till saknas i svaret.
+    /// systemd inte känner till saknas i svaret. Väntar högst tio sekunder på systemctl.
     pub(super) fn visa(&self, enhet: &str, egenskaper: &[&str]) -> Vec<(String, String)> {
         let mut kommando = Command::new(&self.systemctl);
         kommando.arg("show");
         for e in egenskaper {
             kommando.args(["-p", e]);
         }
-        let svar = kommando.arg(enhet).stdin(Stdio::null()).stderr(Stdio::null()).output().map(|u| String::from_utf8_lossy(&u.stdout).to_string()).unwrap_or_default();
+        let Ok(mut barn) = kommando.arg(enhet).stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn() else { return Vec::new() };
+        let start = std::time::Instant::now();
+        loop {
+            match barn.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if start.elapsed() < Duration::from_secs(10) => std::thread::sleep(Duration::from_millis(20)),
+                _ => {
+                    let _ = barn.kill();
+                    let _ = barn.wait();
+                    return Vec::new();
+                }
+            }
+        }
+        let mut svar = String::new();
+        if let Some(mut ut) = barn.stdout.take() {
+            let _ = std::io::Read::read_to_string(&mut ut, &mut svar);
+        }
         svar.lines().filter_map(|rad| rad.split_once('=')).map(|(namn, varde)| (namn.trim().to_string(), varde.trim().to_string())).collect()
+    }
+
+    /// Tjänstens huvudprocess enligt systemd (`MainPID`). `None` = systemd svarar inte, eller
+    /// tjänsten har ingen (0: den kör inte, eller finns inte).
+    pub fn huvudprocess(&self, enhet: &str) -> Option<u32> {
+        self.visa(enhet, &["MainPID"]).into_iter().find(|(namn, _)| namn == "MainPID").and_then(|(_, pid)| pid.parse().ok()).filter(|pid| *pid != 0)
     }
 
     /// Går klockan verkligen, med en utlösning framför sig? systemd säger det med läget

@@ -126,7 +126,8 @@ impl Rigg {
         // ingenting med en klocka som redan är igång (inte heller en utlöpt); bara `restart`
         // drar upp den på nytt. `is-active` för tjänsten svarar med innehållet i filen "aktiv"
         // (annars "active"). `enable` misslyckas om filen "fel_enable" finns, och med
-        // "fel_klocka" börjar klockan aldrig gå.
+        // "fel_klocka" börjar klockan aldrig gå. Tjänstens huvudprocess (`show -p MainPID`)
+        // är den som anropar (provet självt), eller innehållet i filen "huvudpid".
         let systemctl = d.join("systemctl");
         std::fs::write(
             &systemctl,
@@ -148,6 +149,7 @@ case "$1" in
  stop) case "$*" in *.timer) rm -f "$D/klocka" ;; esac ;;
  disable) rm -f "$D/klocka" ;;
  show)
+  case "$*" in *MainPID*) if [ -e "$D/huvudpid" ]; then echo "MainPID=$(cat "$D/huvudpid")"; else echo "MainPID=$PPID"; fi ;; esac
   case "$*" in *.timer)
    if [ -e "$D/klocka" ]; then s=$(cat "$D/klocka"); else s=dead; fi
    echo "SubState=$s"
@@ -390,8 +392,12 @@ fn hela_varvet_ny_version_bekraftas() {
     assert!(tjanst.contains(&format!("ExecStart=\"{}\" --aterstall-om-obekraftad \"{}\"", r.gammal().display(), r.tillstandsfil().display())), "{tjanst}");
     let timer = std::fs::read_to_string(r.enhetsfil(TIMER)).unwrap();
     assert!(timer.contains("OnActiveSec=60") && timer.contains("WantedBy=timers.target"), "{timer}");
+    // Först frågas systemd om tjänsten är robotens egen (när programmet startat, och igen när
+    // uppdateringen börjar), sedan startas klockan.
     let anrop = r.systemctl();
-    assert_eq!(anrop, vec!["daemon-reload".to_string(), format!("enable {TIMER}"), format!("restart {TIMER}"), format!("is-active {TIMER}"), format!("show -p SubState -p NextElapseUSecMonotonic {TIMER}")]);
+    let huvud = format!("show -p MainPID {ENHET}");
+    assert_eq!(anrop[..2], [huvud.clone(), huvud]);
+    assert_eq!(anrop[2..], vec!["daemon-reload".to_string(), format!("enable {TIMER}"), format!("restart {TIMER}"), format!("is-active {TIMER}"), format!("show -p SubState -p NextElapseUSecMonotonic {TIMER}")]);
     assert_eq!(r.klocka().as_deref(), Some("waiting"));
     assert!(matches!(ladda(&r.tillstandsfil()).lage, ProgramLage::Vantar { .. }));
 
@@ -1120,6 +1126,28 @@ fn utan_tjanst_som_startar_om_programmet_gar_det_inte() {
     std::fs::write(rot.join("proc/self/cgroup"), "0::/user.slice/user-1000.slice/session-3.scope\n").unwrap();
     assert_eq!(systemd_enhet(&rot), None);
     assert_eq!(systemd_enhet(&r.d.join("finns-inte")), None);
+}
+
+#[test]
+fn tjansten_ska_ha_robotens_program_som_huvudprocess() {
+    // Återgången dödar och startar om tjänsten som programmet säger sig köra i. Namnet läses ur
+    // /proc/self/cgroup, och där står också en tjänst som programmet bara råkar ha startats
+    // inifrån (för hand över SSH utan egen session, eller av ett skript i en annan tjänst).
+    // Bara en tjänst vars huvudprocess är just det här programmet får röras.
+    let r = Rigg::ny("huvudprocess");
+    assert!(r.status().sparrar.is_empty(), "{:?}", r.status().sparrar);
+    assert!(r.systemctl().contains(&format!("show -p MainPID {ENHET}")), "{:?}", r.systemctl());
+    for annan in ["1", "0", ""] {
+        let mut r = Rigg::ny(&format!("huvudprocess-{}", if annan.is_empty() { "tom" } else { annan }));
+        std::fs::write(r.d.join("huvudpid"), annan).unwrap();
+        assert!(r.starta());
+        r.tills(|s| s.sparrar.iter().any(|t| t.contains("huvudprocess") && t.contains(ENHET)));
+        assert!(matches!(r.sok(), ProgramLage::NyFinns { .. }));
+        let nej = r.u().uppdatera(NY).unwrap_err();
+        assert!(nej.contains("huvudprocess"), "{nej}");
+        orort(&r);
+        assert!(!r.gammal().exists() && !r.systemctl().iter().any(|a| a.starts_with("enable") || a.starts_with("restart") || a.starts_with("kill")), "{:?}", r.systemctl());
+    }
 }
 
 #[test]

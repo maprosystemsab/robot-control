@@ -374,7 +374,9 @@ fn tidstext(s: u64) -> String {
 }
 
 /// systemd-enheten som det här programmet kör som, läst ur `/proc/self/cgroup` under `rot`
-/// (t.ex. `0::/system.slice/robotd.service`). `None` = startat för hand.
+/// (t.ex. `0::/system.slice/robotd.service`). `None` = startat för hand. Namnet är bara ett
+/// förslag: programmet kan ha startats inifrån en annan tjänst. Uppdateraren frågar därför
+/// systemd om tjänstens huvudprocess är det här programmet innan tjänsten får röras.
 pub fn systemd_enhet(rot: &Path) -> Option<String> {
     let text = std::fs::read_to_string(rot.join("proc/self/cgroup")).ok()?;
     text.lines().filter_map(|rad| rad.rsplit('/').next()).map(str::trim).find(|namn| namn.ends_with(".service") && namn.len() > ".service".len()).map(str::to_string)
@@ -625,6 +627,9 @@ struct Delat {
     slut: AtomicBool,
     forutsattningar: Mutex<Option<(Instant, Vec<String>)>>,
     skrivprov: Mutex<Option<(Instant, Vec<String>)>>,
+    /// Är tjänsten (`inst.enhet`) verkligen robotens egen? `None` = inte kontrollerat än,
+    /// `Some(Err)` = nej, med orsaken. Se [`Delat::kontrollera_tjansten`].
+    tjanst: Mutex<Option<Result<(), String>>>,
 }
 
 /// Uppdateringen av robotens eget program. Skapas en gång av robotd.
@@ -678,6 +683,31 @@ impl Delat {
         }
     }
 
+    /// Kontrollerar att tjänsten som programmet säger sig köra i (`inst.enhet`, läst ur
+    /// `/proc/self/cgroup`) verkligen är robotens egen: systemd ska säga att tjänstens
+    /// huvudprocess är just det här programmet. Återgången dödar och startar om tjänsten, och
+    /// i cgroup står också en tjänst som programmet bara har startats inifrån (för hand över
+    /// SSH utan egen session står där `ssh.service`). Anropas från uppdateringens tråd (den
+    /// frågar systemctl): när robotd startat, och alltid när en uppdatering börjar.
+    fn kontrollera_tjansten(&self) {
+        let Some(enhet) = self.inst.enhet.as_deref() else { return };
+        let o = Overvakare { systemctl: self.inst.systemctl.clone(), rot: self.inst.rot.clone(), komponent: self.inst.komponent.clone(), logg: self.inst.mapp.join("program.log") };
+        let jag = std::process::id();
+        let svar = match o.huvudprocess(enhet) {
+            Some(pid) if pid == jag => Ok(()),
+            Some(pid) => Err(format!("Robotens program är inte huvudprocessen i tjänsten {enhet} (systemd säger process {pid}, programmet är process {jag}), så tjänsten får inte startas om härifrån. Kontakta Mapro.")),
+            None => Err(format!("systemd säger inte vilken huvudprocess tjänsten {enhet} har, så det går inte att se att den är robotens egen. Kontakta Mapro.")),
+        };
+        let mut t = self.tjanst.lock().unwrap();
+        if *t != Some(svar.clone()) {
+            if let Err(text) = &svar {
+                logga(&self.inst.mapp, &format!("{}: {text}", self.inst.komponent));
+            }
+            *t = Some(svar);
+            *self.forutsattningar.lock().unwrap() = None;
+        }
+    }
+
     /// Det som hindrar en uppdatering oavsett hur roboten står: fel sorts dator, ingen tjänst
     /// som startar om programmet, eller att det inte går att skriva där det behövs.
     fn fasta_hinder(&self) -> Vec<String> {
@@ -700,6 +730,8 @@ impl Delat {
             h.push(TEXT_INGEN_TJANST.to_string());
         } else if !self.systemctl_finns() {
             h.push("systemctl finns inte på roboten, så den nya versionen går inte att övervaka. Kontakta Mapro.".into());
+        } else if let Some(Err(text)) = &*self.tjanst.lock().unwrap() {
+            h.push(text.clone());
         }
         let malmapp = match self.inst.malfil.as_deref().and_then(|m| m.parent().map(|p| (m, p))) {
             None => {
@@ -948,8 +980,9 @@ impl Delat {
         };
         let inst = &self.inst;
 
-        // 1. Spärrarna (med ett färskt prov av att det går att skriva där det behövs), och
-        //    listan en gång till (den kan ha bytts sedan sökningen).
+        // 1. Spärrarna (med ett färskt prov av att tjänsten är robotens egen och att det går
+        //    att skriva där det behövs), och listan en gång till (den kan ha bytts sedan sökningen).
+        self.kontrollera_tjansten();
         self.fasta_hinder_med(true);
         redo(self)?;
         let plattform = inst.plattform.clone().ok_or_else(|| orort(TEXT_INGEN_PLATTFORM.into()))?;
@@ -1277,24 +1310,31 @@ impl Programuppdaterare {
             slut: AtomicBool::new(false),
             forutsattningar: Mutex::new(None),
             skrivprov: Mutex::new(None),
+            tjanst: Mutex::new(None),
         });
         let (tx, rx) = mpsc::channel();
         let d = delat.clone();
         std::thread::Builder::new()
             .name("programuppdatering".into())
-            .spawn(move || loop {
-                match rx.recv_timeout(VARV) {
-                    Ok(order) => {
-                        match order {
-                            Order::Sok => d.sok(),
-                            Order::Uppdatera(version) => d.uppdatera(&version),
-                        }
-                        d.inre.lock().unwrap().klara += 1;
-                    }
-                    Err(mpsc::RecvTimeoutError::Timeout) => {}
-                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+            .spawn(move || {
+                // Inte medan en ny version väntar på att bekräftas: då uppdateras ingenting.
+                if !d.vantar_som_ny.load(Ordering::SeqCst) {
+                    d.kontrollera_tjansten();
                 }
-                d.bevaka();
+                loop {
+                    match rx.recv_timeout(VARV) {
+                        Ok(order) => {
+                            match order {
+                                Order::Sok => d.sok(),
+                                Order::Uppdatera(version) => d.uppdatera(&version),
+                            }
+                            d.inre.lock().unwrap().klara += 1;
+                        }
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                        Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                    }
+                    d.bevaka();
+                }
             })
             .expect("tråden för programuppdateringen gick inte att starta");
         Programuppdaterare { delat, tx }
