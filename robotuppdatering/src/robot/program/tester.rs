@@ -913,7 +913,13 @@ fn tillstandet_som_inte_gar_att_spara_stoppar_bytet() {
         r.tills(|s| matches!(s.lage, ProgramLage::Pagar { steg: 2, .. }));
         // Härifrån går filen inte att skriva: där den nya filen skulle läggas ligger en mapp.
         let fil = if uppgifterna { r.bytesfil() } else { r.tillstandsfil() };
-        std::fs::create_dir_all(PathBuf::from(format!("{}.ny", fil.display())).join("hinder")).unwrap();
+        // (Läget för steg 2 kan just skrivas: dess `.ny` är då en fil en kort stund.)
+        let hinder = PathBuf::from(format!("{}.ny", fil.display())).join("hinder");
+        let start = Instant::now();
+        while let Err(e) = std::fs::create_dir_all(&hinder) {
+            assert!(start.elapsed() < Duration::from_secs(5), "{}: {e}", hinder.display());
+            std::thread::sleep(Duration::from_millis(5));
+        }
         let text = misslyckad(&r.vanta(fore));
         assert!(text.contains("gick inte att spara") && text.contains("Ingenting har ändrats"), "{text}");
         orort(&r);
