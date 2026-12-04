@@ -170,14 +170,21 @@ själv; appen skickar bara "sök" och "uppdatera" och visar robotens besked.
   dator och inget provbygge, och provstartar den (`--version` ska ge den utlovade versionen).
 - Den gamla programfilen sparas som `<program>.gammal`, den nya byts in med `rename`, och
   robotd avslutar sig så att systemd startar den nya versionen.
-- **Den nya versionen måste bekräfta att den fungerar** (huvudloopen går, styrporten tar
-  emot, styrkortet svarar genom Car_Client). Gör den inte det inom tre minuter byter en
+- **Den nya versionen måste bekräfta att den fungerar** (huvudloopen går, styrkortet svarar
+  genom Car_Client, och styrporten släpper in en riktig anslutning: robotd ansluter till sin
+  egen port som en klient). En version som inte kunde tolka `config.json` (och därför kör på
+  standardvärden) bekräftas aldrig. Gör den inte det inom tre minuter byter en
   systemd-klocka, som robotd skrev före bytet och som kör den *gamla* programfilen
   (`robotd --aterstall-om-obekraftad`), tillbaka och startar om tjänsten. Det gäller också
   en version som kraschar direkt, som hänger, och om roboten startas om under väntan.
   Appen visar då "Roboten gick tillbaka till den förra versionen".
 - Spärrarna är firmwarens: roboten ska stå still, AKTIVERA av, bara föraren ansluten, och
-  styrkortet får inte hålla på att uppdateras.
+  styrkortet får inte hålla på att uppdateras. robotd ska vara huvudprocessen i sin
+  systemd-tjänst (systemd tillfrågas), annars rörs ingenting.
+- Under bytet och tills den nya versionen är bekräftad vägrar robotd provsnurr, skrivning av
+  aktuatorer, autocentrering, VESC-skanning och att spara VESC-profilen.
+- När övervakaren dödar tjänsten (SIGKILL) är det styrkortets egen heartbeat som stoppar
+  hjulen. Roboten står redan still då, men kontrollera kortets heartbeat före ett prov.
 - En robotd som byggts på roboten utan git uppger bara `0.1.0`. En sådan version går inte
   att jämföra och räknas som äldre än allt i listan; `uppdatera.sh` och `skicka_robotd.sh`
   skickar därför med byggnumret (`ROBOTD_BYGGE`).
@@ -188,11 +195,14 @@ och `client/src/robotprogram.rs`. Publicera: `bash scripts/publicera_robotd_lite
 (korsbygger för aarch64 ur git, signerar, skickar ingenting). Prov utan hårdvara:
 
 ```bash
-cargo test -p robotuppdatering --features robot
+cargo test -p robotuppdatering --features robot    # utan --features robot körs bara 2 prov
+cargo test -p robotd
 cargo build -p robotd --features provnyckel && python3 scripts/testa_robotprogram_latsas.py
 cargo build -p robotd      # efteråt: inget provbygge kvar i target
 ```
-Inte provat på en riktig robot än (2026-12-03).
+Provinställningarna under `program` i `config.json` (eget `systemctl`, `frisk_s` …) gäller
+bara i ett provbygge. Granskad och rättad 2026-12-04 (se `uppdatering.md` 11.10).
+Inte provat på en riktig robot än (2026-12-04).
 
 ## Innehåll
 
