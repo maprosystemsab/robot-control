@@ -64,6 +64,19 @@ pub(super) fn synka_mapp(mapp: &Path) {
 }
 
 impl Overvakare {
+    /// Övervakaren för tillståndsfilen `fil` (`…/program-<paket>.json`) som den ser ut på en
+    /// riktig robot. Används bara när uppgifterna om bytet inte går att läsa: då är filens
+    /// namn det enda som säger vilken klocka som ska städas bort.
+    pub fn for_tillstandsfil(fil: &Path) -> Overvakare {
+        let namn = fil.file_stem().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        Overvakare {
+            systemctl: "systemctl".into(),
+            rot: "/".into(),
+            komponent: namn.strip_prefix("program-").unwrap_or(&namn).to_string(),
+            logg: fil.with_file_name("program.log"),
+        }
+    }
+
     fn namn(&self) -> String {
         format!("robotprogram-aterstall-{}", self.komponent)
     }

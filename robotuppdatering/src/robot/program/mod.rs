@@ -31,8 +31,15 @@
 //!
 //! **Filer.** Allt ligger i samma mapp som firmwarens (`/var/lib/robotuppdatering`) men med
 //! paketets namn i filnamnen, så att firmwarens tillstånd och den andra robotd på en robot
-//! med båda lägena inte berörs: `program-<paket>.json` (läget), biljetten, och
-//! `program-hamtat/<paket>/` (filen under en uppdatering). `program.log` är gemensam.
+//! med båda lägena inte berörs: `program-<paket>.json` (läget, det som visas för föraren),
+//! `program-<paket>.byte.json` (uppgifterna om bytet), biljetten, och `program-hamtat/<paket>/`
+//! (filen under en uppdatering). `program.log` är gemensam.
+//!
+//! **Två versioner, två filer.** Läget skrivs av båda versionerna, var och en i sin form. Det
+//! övervakaren behöver för att gå tillbaka står därför INTE där, utan i uppgifterna om bytet
+//! ([`Byte`]): de skrivs en gång, av den gamla versionen före bytet, och den nya versionen
+//! skriver aldrig om dem. Övervakaren är den gamla programfilen och läser alltså alltid en fil
+//! som den själv har skrivit, vilka lägen och fält en senare version än har hittat på.
 
 mod overvakare;
 
@@ -144,23 +151,27 @@ pub struct Bild {
     pub kortversion: Option<String>,
 }
 
-/// Det som står i tillståndsfilen.
+/// Det som står i tillståndsfilen: läget som visas för föraren. Skrivs av båda versionerna
+/// (den som kör skriver i sin form); ingenting som återgången behöver får stå här.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 struct Sparat {
     #[serde(default)]
     lage: ProgramLage,
     #[serde(default)]
     listans_datum: String,
-    /// Det senaste bytet. Står kvar efteråt: övervakaren och städningen läser sina uppgifter här.
-    #[serde(default)]
-    byte: Option<Byte>,
     /// En version som roboten gått tillbaka från.
     #[serde(default)]
     avvisad: Option<String>,
 }
 
-/// Allt som behövs för att bekräfta eller gå tillbaka, också för den gamla programfilen som
-/// övervakaren kör utan några inställningar.
+/// Uppgifterna om det senaste bytet: allt som behövs för att bekräfta eller gå tillbaka,
+/// också för den gamla programfilen som övervakaren kör utan några inställningar. Egen fil
+/// ([`bytesfil`]), skriven EN gång av versionen som gör bytet, före bytet. Den nya versionen
+/// läser den men skriver aldrig om den. Den står kvar efteråt (städningen läser den).
+///
+/// **Formen får bara växa.** En senare version ska kunna läsa filen som den här skrev: nya
+/// fält ska ha `#[serde(default)]`, och inget fält får tas bort eller byta betydelse.
+/// (Provet `uppgifterna_om_bytet_skrivs_en_gang_och_tal_nya_falt` har den första formen.)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct Byte {
     version: String,
@@ -203,8 +214,45 @@ pub fn tillstandsfil(mapp: &Path, komponent: &str) -> PathBuf {
     mapp.join(format!("program-{komponent}.json"))
 }
 
+/// Filen med uppgifterna om bytet ([`Byte`]), bredvid tillståndsfilen `fil`.
+fn bytesfil(fil: &Path) -> PathBuf {
+    fil.with_extension("byte.json")
+}
+
+/// Läser läget. En fil som inte går att tolka (skriven av en annan version, eller skadad) ger
+/// ett tomt läge, och det sägs i loggen: den som kör skriver sedan läget i sin egen form.
 fn ladda(fil: &Path) -> Sparat {
-    std::fs::read(fil).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
+    let Ok(b) = std::fs::read(fil) else { return Sparat::default() };
+    serde_json::from_slice(&b).unwrap_or_else(|e| {
+        if let Some(mapp) = fil.parent() {
+            logga(mapp, &format!("LÄGET I {} GÅR INTE ATT LÄSA ({e}): skrivet av en annan version, eller skadat. Det räknas som tomt.", fil.display()));
+        }
+        Sparat::default()
+    })
+}
+
+/// Det som står i filen med uppgifterna om bytet.
+enum Bytepost {
+    /// Filen finns inte: inget byte har förberetts.
+    Saknas,
+    /// Filen finns men går inte att läsa eller tolka, med orsaken.
+    Otolkbar(String),
+    Finns(Byte),
+}
+
+fn ladda_byte(fil: &Path) -> Bytepost {
+    match std::fs::read(bytesfil(fil)) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Bytepost::Saknas,
+        Err(e) => Bytepost::Otolkbar(e.to_string()),
+        Ok(b) => serde_json::from_slice(&b).map_or_else(|e| Bytepost::Otolkbar(e.to_string()), Bytepost::Finns),
+    }
+}
+
+/// Skriver uppgifterna om bytet (se [`skriv_sakert`]). `Err` = de står inte på disken, och då
+/// får ingenting bytas.
+fn spara_byte(fil: &Path, byte: &Byte) -> Result<(), String> {
+    let data = serde_json::to_vec_pretty(byte).map_err(|e| format!("uppgifterna om bytet går inte att skriva som text: {e}"))?;
+    skriv_sakert(&bytesfil(fil), &data)
 }
 
 /// Skriver `data` till `fil` i ett steg (ny fil bredvid, sedan `rename`), ser till att det
@@ -370,18 +418,25 @@ fn ga_tillbaka(b: &Byte) -> Result<bool, String> {
 
 /// Gör klart en återgång som är bestämd (biljetten heter `.aterstalls`): lägger tillbaka
 /// den gamla programfilen och skriver utfallet. Går att göra om hur många gånger som helst.
-fn slutfor_atergang(fil: &Path) -> Option<Byte> {
+fn slutfor_atergang(fil: &Path, byte: &Byte) {
     let b = Biljett::vid(fil);
+    // Läget kan vara skrivet av den nya versionen i en form som den här inte kan läsa: då är
+    // det tomt, och utfallet skrivs i den här versionens form.
     let mut s = ladda(fil);
-    let Some(byte) = s.byte.clone() else {
-        let _ = std::fs::remove_file(&b.aterstalls);
-        return None;
-    };
     // Hann den nya filen någonsin läggas på plats? Läget blir "väntar" först efter bytet, och
-    // om strömmen bröts just där ligger den nya filen ändå på plats.
+    // om strömmen bröts just där ligger den nya filen ändå på plats. Det antecknas i biljetten
+    // innan något läggs tillbaka, så att en avbruten återgång som görs klar senare vet det
+    // utan att behöva kunna läsa läget.
+    const BYTT: &[u8] = b"bytt";
     let ny_pa_plats = sha256_hex(&byte.mal).as_deref() == Some(byte.ny_sha256.as_str());
-    let bytt = ny_pa_plats || s.lage.vantar() || matches!(s.lage, ProgramLage::GickTillbaka { .. });
-    s.lage = match ga_tillbaka(&byte) {
+    if ny_pa_plats && std::fs::write(&b.aterstalls, BYTT).is_ok() {
+        if let Ok(f) = std::fs::File::open(&b.aterstalls) {
+            let _ = f.sync_all();
+        }
+    }
+    let antecknat = std::fs::read(&b.aterstalls).is_ok_and(|t| t.starts_with(BYTT));
+    let bytt = ny_pa_plats || antecknat || s.lage.vantar() || matches!(s.lage, ProgramLage::GickTillbaka { .. });
+    s.lage = match ga_tillbaka(byte) {
         Ok(_) if bytt => {
             s.avvisad = Some(byte.version.clone());
             ProgramLage::GickTillbaka {
@@ -402,60 +457,111 @@ fn slutfor_atergang(fil: &Path) -> Option<Byte> {
     let _ = std::fs::remove_file(&b.aterstalls);
     synka_mapp(&byte.mapp);
     pagarfil(&byte.rot, false);
-    Some(byte)
 }
 
 /// Gör klart en bekräftelse som är bestämd (biljetten heter `.bekraftas`).
-fn slutfor_bekraftelse(fil: &Path) -> Option<Byte> {
+fn slutfor_bekraftelse(fil: &Path, byte: &Byte) {
     let b = Biljett::vid(fil);
     let mut s = ladda(fil);
-    let byte = s.byte.clone();
-    if let Some(byte) = &byte {
-        s.lage = ProgramLage::Klar { version: byte.version.clone(), fran: byte.fran.clone() };
-        s.avvisad = None;
-        logga(&byte.mapp, &format!("{}: version {} är bekräftad (förut {}).", byte.komponent, byte.version, byte.fran));
-        spara_om_det_gar(fil, &s);
-        pagarfil(&byte.rot, false);
-    }
+    s.lage = ProgramLage::Klar { version: byte.version.clone(), fran: byte.fran.clone() };
+    s.avvisad = None;
+    logga(&byte.mapp, &format!("{}: version {} är bekräftad (förut {}).", byte.komponent, byte.version, byte.fran));
+    spara_om_det_gar(fil, &s);
+    pagarfil(&byte.rot, false);
     let _ = std::fs::remove_file(&b.bekraftas);
-    byte
+    synka_mapp(&byte.mapp);
+}
+
+/// Utfallet är öppet (biljetten finns) men uppgifterna om bytet saknas eller går inte att läsa:
+/// då går det varken att se vilken version som är den nya eller att lägga tillbaka den förra.
+/// Det sägs högt i loggen och som läge, och biljetten tas bort, så att ingenting står kvar i
+/// "väntar" med körningen spärrad. Programmet på plats rörs inte.
+fn avgor_utan_uppgifter(fil: &Path, orsak: &str) {
+    let b = Biljett::vid(fil);
+    let Some(mapp) = fil.parent() else { return };
+    logga(
+        mapp,
+        &format!(
+            "UPPGIFTERNA OM BYTET AV ROBOTENS PROGRAM GÅR INTE ATT LÄSA ({}: {orsak}). Det går varken att bekräfta den nya versionen eller att gå tillbaka till den förra. Programmet på plats rörs inte.",
+            bytesfil(fil).display()
+        ),
+    );
+    let mut s = ladda(fil);
+    let version = match &s.lage {
+        ProgramLage::Pagar { version, .. } | ProgramLage::Vantar { version, .. } => version.clone(),
+        _ => String::new(),
+    };
+    s.lage = ProgramLage::Misslyckad {
+        version,
+        text: "Uppgifterna om bytet av robotens program gick inte att läsa på roboten, så den nya versionen kan inte bekräftas och den förra kan inte läggas tillbaka av sig själv. Kontrollera vilken version roboten kör. Kontakta Mapro.".into(),
+    };
+    spara_om_det_gar(fil, &s);
+    for f in [&b.vantar, &b.aterstalls] {
+        let _ = std::fs::remove_file(f);
+    }
+    synka_mapp(mapp);
+}
+
+/// Texten för uppgifter om bytet som inte finns eller inte går att tolka.
+fn orsak(post: &Bytepost) -> &str {
+    match post {
+        Bytepost::Otolkbar(t) => t,
+        _ => "filen finns inte",
+    }
 }
 
 /// Det övervakaren kör när tiden gått ut (`robotd --aterstall-om-obekraftad TILLSTÅNDSFIL`,
 /// ur den GAMLA programfilen): har den nya versionen inte bekräftat läggs den gamla tillbaka
 /// och tjänsten startas om. Är utfallet redan avgjort städas bara klockan bort. Ger `true`
 /// om roboten gick tillbaka.
+///
+/// Allt den behöver står i uppgifterna om bytet, som samma programfil skrev före bytet. Läget
+/// (som den nya versionen kan ha skrivit om i en annan form) behövs inte för att gå tillbaka.
 pub fn aterstall_om_obekraftad(fil: &Path) -> bool {
     let b = Biljett::vid(fil);
-    let overvakare = ladda(fil).byte.map(|byte| byte.overvakare());
+    let byte = match ladda_byte(fil) {
+        Bytepost::Finns(byte) => byte,
+        post => {
+            // Utan uppgifterna vet övervakaren inte ens vilket program den vaktar. En bestämd
+            // bekräftelse (`.bekraftas`) lämnas åt den nya versionen, som gör klart den själv.
+            let reserv = Overvakare::for_tillstandsfil(fil);
+            if b.vantar.exists() || b.aterstalls.exists() {
+                avgor_utan_uppgifter(fil, orsak(&post));
+                pagarfil(&reserv.rot, false);
+            }
+            if !b.bekraftas.exists() {
+                reserv.avrusta();
+            }
+            return false;
+        }
+    };
+    let overvakare = byte.overvakare();
     if b.bekraftas.exists() {
         // Den nya versionen hann bestämma att den är frisk: gör klart det åt den.
-        slutfor_bekraftelse(fil);
+        slutfor_bekraftelse(fil, &byte);
     } else {
         if b.vantar.exists() {
             // Bara en kan lyckas: den nya versionens bekräftelse byter namn på samma fil.
             let _ = std::fs::rename(&b.vantar, &b.aterstalls);
         }
         if b.aterstalls.exists() {
-            if let Some(byte) = slutfor_atergang(fil) {
-                let o = byte.overvakare();
-                if let Err(t) = o.starta_om(&byte.enhet) {
-                    logga(&byte.mapp, &format!("{}: tjänsten {} gick inte att starta om: {t}", byte.komponent, byte.enhet));
-                }
-                o.avrusta();
-                return true;
+            slutfor_atergang(fil, &byte);
+            if let Err(t) = overvakare.starta_om(&byte.enhet) {
+                logga(&byte.mapp, &format!("{}: tjänsten {} gick inte att starta om: {t}", byte.komponent, byte.enhet));
             }
+            overvakare.avrusta();
+            return true;
         }
     }
     // Redan avgjort (bekräftat, eller återställt av någon annan): klockan behövs inte längre.
-    if let Some(o) = overvakare {
-        o.avrusta();
-    }
+    overvakare.avrusta();
     false
 }
 
 struct Inre {
     sparat: Sparat,
+    /// Uppgifterna om bytet som väntar på att avgöras (den nya versionens kontroll läser dem).
+    byte: Option<Byte>,
     bild: Bild,
     bild_nar: Option<Instant>,
     /// Det senaste erbjudandet (efter en sökning).
@@ -846,13 +952,23 @@ impl Delat {
         //    ångra: den nya filen bredvid programmet, den gamla sparad, tillståndet på disken
         //    och övervakaren igång. Först därefter rörs programmet.
         let bild = redo(self).inspect_err(|_| stada())?;
-        self.steg(version, 5, "Sparar den förra versionen och startar övervakningen", None, true);
+        // Läget ska gå att skriva: efter bytet ska utfallet kunna sägas där.
+        let sparat = {
+            let mut i = self.inre.lock().unwrap();
+            i.sparat.lage = ProgramLage::Pagar { version: version.to_string(), steg: 5, steg_antal: STEG_ANTAL, text: "Sparar den förra versionen och startar övervakningen".into(), procent: None };
+            spara(&self.fil, &i.sparat)
+        };
+        if let Err(t) = sparat {
+            stada();
+            return Err(orort(format!("Tillståndet gick inte att spara ({t}).")));
+        }
         let (ny, gammal) = (bredvid(&mal, "ny"), bredvid(&mal, "gammal"));
         let b = Biljett::vid(&self.fil);
         let overvakare = Overvakare { systemctl: inst.systemctl.clone(), rot: inst.rot.clone(), komponent: inst.komponent.clone(), logg: inst.mapp.join("program.log") };
         let angra = |d: &Delat, text: String| -> String {
             overvakare.avrusta();
-            for f in [&b.vantar, &ny, &gammal] {
+            // Inga uppgifter om ett byte som inte blev av.
+            for f in [&b.vantar, &ny, &gammal, &bytesfil(&d.fil)] {
                 let _ = std::fs::remove_file(f);
             }
             let _ = std::fs::remove_dir_all(&hamtat);
@@ -895,14 +1011,10 @@ impl Delat {
         let byte = forbered().map_err(|t| angra(self, t))?;
         // Uppgifterna om bytet ska bevisligen stå på disken innan något byts: utan dem kan
         // den nya versionen inte se att den är ny, och övervakaren har ingenting att lägga
-        // tillbaka. Går de inte att skriva (och läsa tillbaka) byts ingenting.
-        let sparat = {
-            let mut i = self.inre.lock().unwrap();
-            let forra = i.sparat.byte.replace(byte);
-            spara(&self.fil, &i.sparat).inspect_err(|_| i.sparat.byte = forra)
-        };
-        if let Err(t) = sparat {
-            return Err(angra(self, format!("Tillståndet gick inte att spara ({t}).")));
+        // tillbaka. Går de inte att skriva (och läsa tillbaka) byts ingenting. De skrivs här
+        // och bara här: den nya versionen skriver aldrig om dem.
+        if let Err(t) = spara_byte(&self.fil, &byte) {
+            return Err(angra(self, format!("Uppgifterna om bytet gick inte att spara ({t}).")));
         }
         if let Err(e) = std::fs::File::create(&b.vantar).and_then(|f| f.sync_all()) {
             return Err(angra(self, format!("Tillståndet gick inte att spara ({e}).")));
@@ -987,7 +1099,7 @@ impl Delat {
         }
         let (huvudloopen, kortet) = {
             let i = self.inre.lock().unwrap();
-            let kravs = i.sparat.byte.as_ref().is_some_and(|b| b.kort_svarade);
+            let kravs = i.byte.as_ref().is_some_and(|b| b.kort_svarade);
             (i.bild_nar.is_some_and(|n| n.elapsed() <= HALSA_FARSK), !kravs || i.bild.kort_svarar)
         };
         let frisk = huvudloopen && kortet && self.porten_svarar();
@@ -1001,14 +1113,14 @@ impl Delat {
                 return;
             }
         }
+        let Some(byte) = self.inre.lock().unwrap().byte.clone() else { return };
         // Bara en kan lyckas: övervakaren byter namn på samma fil när den går tillbaka.
         if std::fs::rename(&b.vantar, &b.bekraftas).is_err() {
             return;
         }
         synka_mapp(&self.inst.mapp);
-        if let Some(byte) = slutfor_bekraftelse(&self.fil) {
-            byte.overvakare().avrusta();
-        }
+        slutfor_bekraftelse(&self.fil, &byte);
+        byte.overvakare().avrusta();
         let _ = std::fs::remove_dir_all(self.inst.mapp.join("program-hamtat").join(&self.inst.komponent));
         // Sist det som syns utåt: när statusen säger "klar" är allt städat.
         self.inre.lock().unwrap().sparat = ladda(&self.fil);
@@ -1025,62 +1137,84 @@ impl Programuppdaterare {
         }
         let fil = tillstandsfil(&inst.mapp, &inst.komponent);
         let b = Biljett::vid(&fil);
+        let post = ladda_byte(&fil);
         let mut s = ladda(&fil);
         // Är det här den nya versionen? Det avgörs på programfilen som kör, inte på
         // versionsnumret (som inte går att lita på för ett program byggt på roboten).
-        let jag_ar_ny = s.byte.as_ref().is_some_and(|x| sha256_hex(&inst.korande).as_deref() == Some(x.ny_sha256.as_str()));
-        let (mut vantar_som_ny, mut avsluta) = (false, false);
-        if b.bekraftas.exists() {
-            // Bekräftelsen var bestämd men inte färdigskriven när programmet slutade.
-            if let Some(byte) = slutfor_bekraftelse(&fil) {
-                byte.overvakare().avrusta();
+        let jag_ar_ny = matches!(&post, Bytepost::Finns(x) if sha256_hex(&inst.korande).as_deref() == Some(x.ny_sha256.as_str()));
+        let byte = match post {
+            Bytepost::Finns(byte) => Some(byte),
+            post => {
+                if b.vantar.exists() || b.aterstalls.exists() || b.bekraftas.exists() {
+                    // Utfallet är öppet men uppgifterna om bytet går inte att läsa: det går inte
+                    // att se om det här är den nya versionen, och ingenting går att lägga tillbaka.
+                    avgor_utan_uppgifter(&fil, orsak(&post));
+                    let _ = std::fs::remove_file(&b.bekraftas);
+                    Overvakare { systemctl: inst.systemctl.clone(), rot: inst.rot.clone(), komponent: inst.komponent.clone(), logg: inst.mapp.join("program.log") }.avrusta();
+                    pagarfil(&inst.rot, false);
+                    s = ladda(&fil);
+                } else if let Bytepost::Otolkbar(t) = &post {
+                    logga(&inst.mapp, &format!("{}: uppgifterna om det förra bytet ({}) går inte att läsa ({t}). Ingenting väntar på att avgöras.", inst.komponent, bytesfil(&fil).display()));
+                }
+                None
             }
-            s = ladda(&fil);
-        } else if b.aterstalls.exists() || (b.vantar.exists() && !jag_ar_ny && std::fs::rename(&b.vantar, &b.aterstalls).is_ok()) {
-            // Återgången var bestämd men inte färdig, eller så kör det gamla programmet fast
-            // utfallet är öppet: då blev bytet aldrig av (strömmen bröts strax före).
-            if let Some(byte) = slutfor_atergang(&fil) {
+        };
+        // Uppgifterna om bytet, om det här är den nya versionen som väntar på att bekräftas.
+        let mut vantande = None;
+        let mut avsluta = false;
+        match byte {
+            Some(byte) if b.bekraftas.exists() => {
+                // Bekräftelsen var bestämd men inte färdigskriven när programmet slutade.
+                slutfor_bekraftelse(&fil, &byte);
                 byte.overvakare().avrusta();
+                s = ladda(&fil);
             }
-            s = ladda(&fil);
-            // Är det här den nya versionen ska den inte köra vidare: den gamla ligger på plats.
-            avsluta = jag_ar_ny;
-        } else if b.vantar.exists() && jag_ar_ny {
-            if let Some(byte) = &s.byte {
+            Some(byte) if b.aterstalls.exists() || (b.vantar.exists() && !jag_ar_ny && std::fs::rename(&b.vantar, &b.aterstalls).is_ok()) => {
+                // Återgången var bestämd men inte färdig, eller så kör det gamla programmet fast
+                // utfallet är öppet: då blev bytet aldrig av (strömmen bröts strax före).
+                slutfor_atergang(&fil, &byte);
+                byte.overvakare().avrusta();
+                s = ladda(&fil);
+                // Är det här den nya versionen ska den inte köra vidare: den gamla ligger på plats.
+                avsluta = jag_ar_ny;
+            }
+            Some(byte) if b.vantar.exists() && jag_ar_ny => {
                 s.lage = ProgramLage::Vantar { version: byte.version.clone(), fran: byte.fran.clone(), text: TEXT_KONTROLLERAR.into() };
                 spara_om_det_gar(&fil, &s);
                 pagarfil(&inst.rot, true);
-                vantar_som_ny = true;
+                vantande = Some(byte);
             }
-        } else {
-            // Ingenting väntar på att avgöras.
-            let fore = s.lage.clone();
-            s.lage = match s.lage {
-                ProgramLage::Pagar { version, .. } => {
-                    // Programmet slutade under hämtningen eller kontrollen, före bytet.
-                    if let Some(mal) = &inst.malfil {
-                        let _ = std::fs::remove_file(bredvid(mal, "ny"));
+            _ => {
+                // Ingenting väntar på att avgöras.
+                let fore = s.lage.clone();
+                s.lage = match s.lage {
+                    ProgramLage::Pagar { version, .. } => {
+                        // Programmet slutade under hämtningen eller kontrollen, före bytet.
+                        if let Some(mal) = &inst.malfil {
+                            let _ = std::fs::remove_file(bredvid(mal, "ny"));
+                        }
+                        let _ = std::fs::remove_dir_all(inst.mapp.join("program-hamtat").join(&inst.komponent));
+                        pagarfil(&inst.rot, false);
+                        ProgramLage::Misslyckad { version, text: "Robotens program startade om under uppdateringen, innan något hade bytts. Ingenting har ändrats på roboten.".into() }
                     }
-                    let _ = std::fs::remove_dir_all(inst.mapp.join("program-hamtat").join(&inst.komponent));
-                    pagarfil(&inst.rot, false);
-                    ProgramLage::Misslyckad { version, text: "Robotens program startade om under uppdateringen, innan något hade bytts. Ingenting har ändrats på roboten.".into() }
+                    ProgramLage::Vantar { version, fran, .. } if jag_ar_ny => ProgramLage::Klar { version, fran },
+                    ProgramLage::Vantar { version, fran, .. } => {
+                        ProgramLage::GickTillbaka { text: format!("Den nya versionen ({version}) kör inte. Roboten kör den förra versionen ({fran})."), version, fran }
+                    }
+                    // Ett gammalt "klar" gäller inte längre om programmet sedan har bytts på annat
+                    // sätt (installerat för hand): då är det en annan version som kör.
+                    ProgramLage::Klar { version, .. } if version != inst.version => ProgramLage::Vilar,
+                    l @ (ProgramLage::Klar { .. } | ProgramLage::Misslyckad { .. } | ProgramLage::GickTillbaka { .. }) => l,
+                    _ => ProgramLage::Vilar,
+                };
+                if s.lage != fore {
+                    spara_om_det_gar(&fil, &s);
                 }
-                ProgramLage::Vantar { version, fran, .. } if jag_ar_ny => ProgramLage::Klar { version, fran },
-                ProgramLage::Vantar { version, fran, .. } => {
-                    ProgramLage::GickTillbaka { text: format!("Den nya versionen ({version}) kör inte. Roboten kör den förra versionen ({fran})."), version, fran }
-                }
-                // Ett gammalt "klar" gäller inte längre om programmet sedan har bytts på annat
-                // sätt (installerat för hand): då är det en annan version som kör.
-                ProgramLage::Klar { version, .. } if version != inst.version => ProgramLage::Vilar,
-                l @ (ProgramLage::Klar { .. } | ProgramLage::Misslyckad { .. } | ProgramLage::GickTillbaka { .. }) => l,
-                _ => ProgramLage::Vilar,
-            };
-            if s.lage != fore {
-                spara_om_det_gar(&fil, &s);
             }
         }
+        let vantar_som_ny = vantande.is_some();
         let delat = Arc::new(Delat {
-            inre: Mutex::new(Inre { sparat: s, bild: Bild::default(), bild_nar: None, erbjudande: None, klara: 0, frisk_sedan: None, port: None }),
+            inre: Mutex::new(Inre { sparat: s, byte: vantande, bild: Bild::default(), bild_nar: None, erbjudande: None, klara: 0, frisk_sedan: None, port: None }),
             inst,
             fil,
             vantar_som_ny: AtomicBool::new(vantar_som_ny),

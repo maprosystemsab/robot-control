@@ -182,6 +182,11 @@ impl Rigg {
         tillstandsfil(&self.inst.mapp, PAKET)
     }
 
+    /// Filen med uppgifterna om bytet (skrivs av den gamla versionen, före bytet).
+    fn bytesfil(&self) -> PathBuf {
+        self.inst.mapp.join(format!("program-{PAKET}.byte.json"))
+    }
+
     fn publicera(&self, lopnummer: u64, version: &str, fil: &[u8]) {
         self.publicera_med(lopnummer, version, har_plattform(), fil, "");
     }
@@ -683,22 +688,26 @@ fn utan_overvakare_byts_ingenting() {
 
 #[test]
 fn tillstandet_som_inte_gar_att_spara_stoppar_bytet() {
-    // Går tillståndet inte att skriva strax före bytet får ingenting bytas: utan det vet varken
-    // den nya versionen eller övervakaren vad som ska bekräftas eller läggas tillbaka.
-    let r = Rigg::ny("osparat");
-    assert!(matches!(r.sok(), ProgramLage::NyFinns { .. }));
-    r.langsam.store(true, Ordering::SeqCst);
-    let fore = r.u().klara_order();
-    r.tills(|_| r.u().delat.bild().is_some());
-    r.u().uppdatera(NY).unwrap();
-    r.tills(|s| matches!(s.lage, ProgramLage::Pagar { steg: 2, .. }));
-    // Härifrån går tillståndsfilen inte att skriva: där den nya filen skulle läggas ligger en mapp.
-    std::fs::create_dir_all(r.tillstandsfil().with_extension("json.ny").join("hinder")).unwrap();
-    let text = misslyckad(&r.vanta(fore));
-    assert!(text.contains("Tillståndet gick inte att spara") && text.contains("Ingenting har ändrats"), "{text}");
-    orort(&r);
-    assert!(!PathBuf::from(format!("{}.ny", r.mal().display())).exists());
-    assert!(!r.systemctl().iter().any(|a| a.starts_with("enable")), "övervakaren ska inte ha startats: {:?}", r.systemctl());
+    // Går läget eller uppgifterna om bytet inte att skriva strax före bytet får ingenting bytas:
+    // utan dem vet varken den nya versionen eller övervakaren vad som ska bekräftas eller läggas tillbaka.
+    for (namn, uppgifterna) in [("osparat-lage", false), ("osparat-byte", true)] {
+        let r = Rigg::ny(namn);
+        assert!(matches!(r.sok(), ProgramLage::NyFinns { .. }));
+        r.langsam.store(true, Ordering::SeqCst);
+        let fore = r.u().klara_order();
+        r.tills(|_| r.u().delat.bild().is_some());
+        r.u().uppdatera(NY).unwrap();
+        r.tills(|s| matches!(s.lage, ProgramLage::Pagar { steg: 2, .. }));
+        // Härifrån går filen inte att skriva: där den nya filen skulle läggas ligger en mapp.
+        let fil = if uppgifterna { r.bytesfil() } else { r.tillstandsfil() };
+        std::fs::create_dir_all(PathBuf::from(format!("{}.ny", fil.display())).join("hinder")).unwrap();
+        let text = misslyckad(&r.vanta(fore));
+        assert!(text.contains("gick inte att spara") && text.contains("Ingenting har ändrats"), "{text}");
+        orort(&r);
+        assert!(!PathBuf::from(format!("{}.ny", r.mal().display())).exists());
+        assert!(!r.systemctl().iter().any(|a| a.starts_with("enable")), "övervakaren ska inte ha startats: {:?}", r.systemctl());
+        assert!(!r.bytesfil().exists(), "inga uppgifter om ett byte som inte blev av");
+    }
 }
 
 #[test]
@@ -717,6 +726,80 @@ fn sparningen_sager_till_nar_den_inte_gar() {
     std::fs::create_dir_all(d.join("program-y.json/hinder")).unwrap();
     assert!(spara(&d.join("program-y.json"), &s).is_err());
     let _ = std::fs::remove_dir_all(&d);
+}
+
+#[test]
+fn den_gamla_versionen_gar_tillbaka_fast_den_nya_skrivit_om_tillstandet() {
+    // En framtida version kan ha lägen och fält som den gamla inte känner till, och den skriver
+    // läget när den startar. Övervakaren kör den GAMLA programfilen: det den behöver för att gå
+    // tillbaka får inte stå i en fil som den nya versionen skriver om.
+    let mut r = Rigg::ny("nytt-format");
+    r.byt_in();
+    r.dod();
+    let uppgifter = std::fs::read(r.bytesfil()).expect("uppgifterna om bytet ska ligga i en egen fil");
+    std::fs::write(r.tillstandsfil(), br#"{"format":2,"lage":{"KontrollerasIFleraSteg":{"version":"0.1.0+202612030000","steg":[1,2]}},"nytt_falt":true}"#).unwrap();
+    let fore = r.systemctl().len();
+    r.tiden_gar_ut();
+    assert_eq!(r.pa_plats(), GAMMAL, "den gamla versionen ska ligga på plats igen");
+    let anrop = r.systemctl()[fore..].to_vec();
+    assert!(anrop.contains(&format!("restart --no-block {ENHET}")) && anrop.contains(&format!("disable --now {TIMER}")), "{anrop:?}");
+    assert!(r.biljetter().is_empty() && !r.enhetsfil(TIMER).exists());
+    assert_eq!(std::fs::read(r.bytesfil()).unwrap(), uppgifter, "uppgifterna om bytet skrivs inte om");
+    // Den gamla versionen startar och säger vad som hände, i sitt eget format.
+    assert!(r.starta());
+    let s = r.status();
+    assert!(matches!(&s.lage, ProgramLage::GickTillbaka { version, fran, .. } if version == NY && fran == GAMMAL), "{:?}", s.lage);
+    assert_eq!(s.avvisad.as_deref(), Some(NY));
+}
+
+#[test]
+fn uppgifterna_om_bytet_skrivs_en_gang_och_tal_nya_falt() {
+    let mut r = Rigg::ny("bytesfil");
+    r.byt_in();
+    // Läget och uppgifterna om bytet är två filer: läget skrivs av båda versionerna, uppgifterna bara före bytet.
+    let uppgifter = std::fs::read(r.bytesfil()).unwrap();
+    assert!(!String::from_utf8_lossy(&std::fs::read(r.tillstandsfil()).unwrap()).contains("gammal_sha256"), "uppgifterna om bytet ska inte stå i lägesfilen");
+    // En äldre version har skrivit filen med ett fält som den här inte känner till: det läses ändå.
+    let mut med_nytt: serde_json::Value = serde_json::from_slice(&uppgifter).unwrap();
+    med_nytt["falt_fran_en_annan_version"] = serde_json::json!({"a": 1});
+    let med_nytt = serde_json::to_vec(&med_nytt).unwrap();
+    std::fs::write(r.bytesfil(), &med_nytt).unwrap();
+    assert!(r.starta());
+    assert!(r.status().lage.vantar() && r.u().vantar_pa_bekraftelse(), "{:?}", r.status().lage);
+    r.tills(|s| matches!(s.lage, ProgramLage::Klar { .. }));
+    assert_eq!(std::fs::read(r.bytesfil()).unwrap(), med_nytt, "den nya versionen skriver aldrig om uppgifterna om bytet");
+    // Formen på filen får bara växa (nya fält med standardvärde): så här ser den ut i den första
+    // versionen som lagts ut, och så ska varje senare version kunna läsa den.
+    let forsta = br#"{"version":"0.1.0+202612030000","fran":"0.1.0+202612010000","mal":"/usr/local/bin/robotd","gammal":"/usr/local/bin/robotd.gammal",
+        "ny_sha256":"aa","gammal_sha256":"bb","kort_svarade":true,"tidsgrans_s":180,"komponent":"robotd-lite","enhet":"robotd.service",
+        "systemctl":"systemctl","rot":"/","mapp":"/var/lib/robotuppdatering"}"#;
+    let byte: Byte = serde_json::from_slice(forsta).unwrap();
+    assert_eq!((byte.version.as_str(), byte.enhet.as_str(), byte.tidsgrans_s, byte.kort_svarade), (NY, "robotd.service", 180, true));
+}
+
+#[test]
+fn olasliga_uppgifter_om_bytet_sags_hogt_och_ingenting_vantar_for_alltid() {
+    // Uppgifterna om bytet är förstörda (disken): då går det varken att bekräfta eller gå tillbaka.
+    // Det ska stå i klartext, och ingenting ska stå kvar i "väntar" med körningen spärrad.
+    for (namn, overvakaren_forst) in [("olaslig-overvakare", true), ("olaslig-start", false)] {
+        let mut r = Rigg::ny(namn);
+        r.byt_in();
+        r.dod();
+        std::fs::write(r.bytesfil(), b"{ inte json").unwrap();
+        if overvakaren_forst {
+            r.tiden_gar_ut();
+            assert!(r.biljetter().is_empty(), "{:?}", r.biljetter());
+        }
+        assert!(r.starta());
+        let text = misslyckad(&r.status().lage);
+        assert!(text.contains("gick inte att läsa") && text.contains("Mapro"), "{text}");
+        assert!(r.biljetter().is_empty(), "{:?}", r.biljetter());
+        assert!(!r.u().sparrar_korning() && !r.u().vantar_pa_bekraftelse() && !r.u().dags_att_avsluta());
+        assert_eq!(r.pa_plats(), NY, "utan uppgifterna rörs inte programmet");
+        assert!(std::fs::read_to_string(r.inst.mapp.join("program.log")).unwrap().contains("GÅR INTE ATT LÄSA"), "det ska stå i loggen");
+        // (Övervakaren vet utan uppgifterna inte var provets rot ligger: på en robot är den "/".)
+        assert!(overvakaren_forst || !r.inst.rot.join(crate::robot::PAGARFIL).exists());
+    }
 }
 
 #[test]
