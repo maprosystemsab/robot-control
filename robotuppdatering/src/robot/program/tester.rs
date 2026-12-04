@@ -1375,3 +1375,55 @@ fn programmet_som_startar_om_mitt_i_hamtningen_har_inte_andrat_nagot() {
     assert!(text.contains("startade om") && text.contains("Ingenting har ändrats"), "{text}");
     orort(&r);
 }
+
+/// Väntar tills tråden står på stället `plats` (se `prov_parkera`).
+fn vanta_parkerad(r: &Rigg, plats: &str) {
+    let parkerad = r.inst.mapp.join(format!("prov-parkerad-{plats}"));
+    let start = Instant::now();
+    while !parkerad.exists() {
+        assert!(start.elapsed() < Duration::from_secs(10), "tråden kom aldrig fram till {plats}");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// Frågar efter statusen i en egen tråd, som huvudloopen gör. Svaret kommer på kanalen.
+fn status_i_annan_trad(r: &Rigg) -> mpsc::Receiver<ProgramStatus> {
+    let (tx, rx) = mpsc::channel();
+    let u = r.p.as_ref().expect("programmet kör inte").u.clone();
+    std::thread::spawn(move || {
+        let _ = tx.send(u.status());
+    });
+    rx
+}
+
+#[test]
+fn tjanstkontrollen_och_statusen_laser_inte_varandra() {
+    // Granskningen 2026-12-04b (fynd 1): uppdateringens tråd tog låset om tjänsten och sedan
+    // det om de fasta hindren, och statusen (huvudloopen) tog dem i omvänd ordning. Kom de
+    // samtidigt låste de varandra för alltid: SentinAnts vakthund startade om robotd, och Lite
+    // hängde tills någon startade om den. Här stannar uppdateringens tråd mitt i kontrollen av
+    // tjänsten (när robotd startar), och statusen frågas under tiden.
+    let mut r = Rigg::ny("lasordning");
+    let parkera = r.inst.mapp.join("prov-parkera-tjanstkontrollen");
+    std::fs::write(&parkera, b"").unwrap();
+    assert!(r.starta());
+    vanta_parkerad(&r, "tjanstkontrollen");
+    let status = status_i_annan_trad(&r);
+    // Statusen hinner fram till låsen.
+    std::thread::sleep(Duration::from_millis(150));
+    std::fs::remove_file(&parkera).unwrap();
+    let s = status.recv_timeout(Duration::from_secs(5)).expect("statusen kom aldrig: kontrollen av tjänsten och statusen låste varandra");
+    assert!(s.sparrar.is_empty(), "{:?}", s.sparrar);
+    // Uppdateringens tråd kom också vidare: en sökning blir klar.
+    let (tx, rx) = mpsc::channel();
+    let u = r.p.as_ref().unwrap().u.clone();
+    std::thread::spawn(move || {
+        let fore = u.klara_order();
+        u.sok();
+        while u.klara_order() == fore {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let _ = tx.send(());
+    });
+    rx.recv_timeout(Duration::from_secs(10)).expect("uppdateringens tråd kom aldrig vidare");
+}

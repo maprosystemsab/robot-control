@@ -369,6 +369,23 @@ fn aldre_kopia(gammal: &Path) -> PathBuf {
     bredvid(gammal, "forra")
 }
 
+/// Bara i proven: tråden stannar här så länge filen `prov-parkera-<plats>` finns i
+/// tillståndsmappen (högst tio sekunder), och säger att den står här med filen
+/// `prov-parkerad-<plats>`. Så går det att pröva vad som händer när en annan tråd kommer
+/// medan den här står på ett bestämt ställe (låsordningen), utan att hoppas på tur.
+#[cfg(test)]
+fn prov_parkera(mapp: &Path, plats: &str) {
+    let parkera = mapp.join(format!("prov-parkera-{plats}"));
+    if !parkera.exists() {
+        return;
+    }
+    let _ = std::fs::write(mapp.join(format!("prov-parkerad-{plats}")), b"");
+    let start = Instant::now();
+    while parkera.exists() && start.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
 fn pagarfil(rot: &Path, pa: bool) {
     let fil = rot.join(PAGARFIL);
     if pa {
@@ -762,12 +779,24 @@ impl Delat {
             Some(pid) => Err(format!("Robotens program är inte huvudprocessen i tjänsten {enhet} (systemd säger process {pid}, programmet är process {jag}), så tjänsten får inte startas om härifrån. Kontakta Mapro.")),
             None => Err(format!("systemd säger inte vilken huvudprocess tjänsten {enhet} har, så det går inte att se att den är robotens egen. Kontakta Mapro.")),
         };
-        let mut t = self.tjanst.lock().unwrap();
-        if *t != Some(svar.clone()) {
-            if let Err(text) = &svar {
-                logga(&self.inst.mapp, &format!("{}: {text}", self.inst.komponent));
+        // Aldrig två lås samtidigt: statusen (huvudloopen) tar låset om de fasta hindren och
+        // läser sedan svaret här (granskningen 2026-12-04b, fynd 1: med låsen i olika ordning
+        // låste trådarna varandra för alltid). Svaret skrivs, låset släpps, och först sedan
+        // glöms de sparade hindren.
+        let andrat = {
+            let mut t = self.tjanst.lock().unwrap();
+            let andrat = *t != Some(svar.clone());
+            if andrat {
+                if let Err(text) = &svar {
+                    logga(&self.inst.mapp, &format!("{}: {text}", self.inst.komponent));
+                }
+                *t = Some(svar);
             }
-            *t = Some(svar);
+            andrat
+        };
+        if andrat {
+            #[cfg(test)]
+            prov_parkera(&self.inst.mapp, "tjanstkontrollen");
             *self.forutsattningar.lock().unwrap() = None;
         }
     }
@@ -780,6 +809,9 @@ impl Delat {
 
     /// Som [`Self::fasta_hinder`]; med `prova_nu` görs skrivprovet om oavsett hur färskt det är.
     fn fasta_hinder_med(&self, prova_nu: bool) -> Vec<String> {
+        // Svaret om tjänsten läses (och låset släpps) INNAN låset om hindren tas: kontrollen av
+        // tjänsten tar dem i den ordningen (se [`Self::kontrollera_tjansten`]).
+        let tjanst = self.tjanst.lock().unwrap().clone();
         let mut f = self.forutsattningar.lock().unwrap();
         if let (false, Some((nar, h))) = (prova_nu, &*f) {
             if nar.elapsed() < FORUTSATTNINGAR_GALLER {
@@ -794,7 +826,7 @@ impl Delat {
             h.push(TEXT_INGEN_TJANST.to_string());
         } else if !self.systemctl_finns() {
             h.push("systemctl finns inte på roboten, så den nya versionen går inte att övervaka. Kontakta Mapro.".into());
-        } else if let Some(Err(text)) = &*self.tjanst.lock().unwrap() {
+        } else if let Some(Err(text)) = &tjanst {
             h.push(text.clone());
         }
         let malmapp = match self.inst.malfil.as_deref().and_then(|m| m.parent().map(|p| (m, p))) {
