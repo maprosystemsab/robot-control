@@ -432,12 +432,12 @@ fn hela_varvet_ny_version_bekraftas() {
     assert!(tjanst.contains(&format!("ExecStart=\"{}\" --aterstall-om-obekraftad \"{}\"", r.gammal().display(), r.tillstandsfil().display())), "{tjanst}");
     let timer = std::fs::read_to_string(r.enhetsfil(TIMER)).unwrap();
     assert!(timer.contains("OnActiveSec=60") && timer.contains("WantedBy=timers.target"), "{timer}");
-    // Först frågas systemd om tjänsten är robotens egen (när programmet startat, och igen när
-    // uppdateringen börjar), sedan startas klockan.
+    // Först frågas systemd om tjänsten är robotens egen (när programmet startat, vid sökningen
+    // och igen när uppdateringen börjar), sedan startas klockan.
     let anrop = r.systemctl();
     let huvud = format!("show -p MainPID {ENHET}");
-    assert_eq!(anrop[..2], [huvud.clone(), huvud]);
-    assert_eq!(anrop[2..], vec!["daemon-reload".to_string(), format!("enable {TIMER}"), format!("restart {TIMER}"), format!("is-active {TIMER}"), format!("show -p SubState -p NextElapseUSecMonotonic {TIMER}")]);
+    assert_eq!(anrop[..3], [huvud.clone(), huvud.clone(), huvud]);
+    assert_eq!(anrop[3..], vec!["daemon-reload".to_string(), format!("enable {TIMER}"), format!("restart {TIMER}"), format!("is-active {TIMER}"), format!("show -p SubState -p NextElapseUSecMonotonic {TIMER}")]);
     assert_eq!(r.klocka().as_deref(), Some("waiting"));
     assert!(matches!(ladda(&r.tillstandsfil()).lage, ProgramLage::Vantar { .. }));
 
@@ -1339,6 +1339,12 @@ fn tjansten_ska_ha_robotens_program_som_huvudprocess() {
         assert!(nej.contains("huvudprocess"), "{nej}");
         orort(&r);
         assert!(!r.gammal().exists() && !r.systemctl().iter().any(|a| a.starts_with("enable") || a.starts_with("restart") || a.starts_with("kill")), "{:?}", r.systemctl());
+        // Svarade systemd bara fel just då (eller inte alls) är hindret inte för evigt: det
+        // prövas om vid nästa sökning, och sedan går uppdateringen.
+        std::fs::remove_file(r.d.join("huvudpid")).unwrap();
+        assert!(matches!(r.sok(), ProgramLage::NyFinns { .. }));
+        r.tills(|s| s.sparrar.is_empty());
+        r.byt_in();
     }
 }
 

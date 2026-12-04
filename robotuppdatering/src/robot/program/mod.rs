@@ -751,7 +751,8 @@ impl Delat {
     /// huvudprocess är just det här programmet. Återgången dödar och startar om tjänsten, och
     /// i cgroup står också en tjänst som programmet bara har startats inifrån (för hand över
     /// SSH utan egen session står där `ssh.service`). Anropas från uppdateringens tråd (den
-    /// frågar systemctl): när robotd startat, och alltid när en uppdatering börjar.
+    /// frågar systemctl): när robotd startat, vid varje sökning och alltid när en uppdatering
+    /// börjar. Ett nej är alltså inte för evigt (systemd kan ha svarat fel just då).
     fn kontrollera_tjansten(&self) {
         let Some(enhet) = self.inst.enhet.as_deref() else { return };
         let o = Overvakare { systemctl: self.inst.systemctl.clone(), rot: self.inst.rot.clone(), komponent: self.inst.komponent.clone(), logg: self.inst.mapp.join("program.log") };
@@ -1522,6 +1523,7 @@ impl Programuppdaterare {
                                 Order::Sok => {
                                     // Härifrån får nästa sökning läggas i kö (den ser en nyare lista).
                                     d.sok_vantar.store(false, Ordering::SeqCst);
+                                    d.kontrollera_tjansten();
                                     d.sok()
                                 }
                                 Order::Uppdatera(version) => d.uppdatera(&version),
