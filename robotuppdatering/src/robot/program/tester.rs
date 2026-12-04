@@ -296,14 +296,30 @@ exit 0
         self.u().status()
     }
 
+    /// Väntar tills `villkor` gäller (länge nog också för en hårt belastad dator).
     fn tills(&self, villkor: impl Fn(&ProgramStatus) -> bool) {
-        for _ in 0..600 {
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(15) {
             if villkor(&self.status()) {
                 return;
             }
             std::thread::sleep(Duration::from_millis(10));
         }
         panic!("blev aldrig så: {:?}", self.status());
+    }
+
+    /// Begär uppdateringen till [`NY`] (efter en sökning), och kräver att den börjar. En färsk
+    /// lägesbild väntas in först: på en hårt belastad dator kan "huvudloopen" ha stått still.
+    fn begar(&self) {
+        let start = Instant::now();
+        loop {
+            self.tills(|_| self.u().delat.bild().is_some());
+            match self.u().uppdatera(NY) {
+                Ok(()) => return,
+                Err(t) if t.contains("färskt besked") && start.elapsed() < Duration::from_secs(10) => continue,
+                Err(t) => panic!("uppdateringen började inte: {t}"),
+            }
+        }
     }
 
     fn vanta(&self, fore: u64) -> ProgramLage {
@@ -327,9 +343,7 @@ exit 0
     fn uppdatera(&self) -> ProgramLage {
         assert_eq!(self.sok(), ProgramLage::NyFinns { version: NY.into(), nyheter: "Snabbare start".into() });
         let fore = self.u().klara_order();
-        // En färsk lägesbild ska finnas (på en hårt belastad dator kan "huvudloopen" ha stått still).
-        self.tills(|_| self.u().delat.bild().is_some());
-        self.u().uppdatera(NY).unwrap();
+        self.begar();
         self.vanta(fore)
     }
 
@@ -485,7 +499,7 @@ fn skrivprovet_nots_inte_pa_minneskortet() {
     if std::fs::write(bin.join("prov"), b"").is_err() {
         assert!(matches!(r.sok(), ProgramLage::NyFinns { .. }));
         let fore = r.u().klara_order();
-        r.u().uppdatera(NY).unwrap();
+        r.begar();
         let text = misslyckad(&r.vanta(fore));
         assert!(text.contains("får inte skriva") && text.contains("Ingenting har ändrats"), "{text}");
     }
@@ -648,7 +662,7 @@ fn stromavbrott_precis_fore_bytet() {
     std::fs::create_dir_all(&r.inst.mapp).unwrap();
     std::fs::write(r.inst.mapp.join("prov-do-fore-bytet"), b"").unwrap();
     assert!(matches!(r.sok(), ProgramLage::NyFinns { .. }));
-    r.u().uppdatera(NY).unwrap();
+    r.begar();
     r.tills(|_| r.inst.mapp.join("prov-dog").exists());
     assert!(r.enhetsfil(TIMER).exists() && r.biljetter().len() == 1);
     assert_eq!(r.pa_plats(), GAMMAL);
@@ -671,7 +685,7 @@ fn stromavbrott_precis_fore_bytet_och_overvakaren_hinner_forst() {
     std::fs::create_dir_all(&r.inst.mapp).unwrap();
     std::fs::write(r.inst.mapp.join("prov-do-fore-bytet"), b"").unwrap();
     assert!(matches!(r.sok(), ProgramLage::NyFinns { .. }));
-    r.u().uppdatera(NY).unwrap();
+    r.begar();
     r.tills(|_| r.inst.mapp.join("prov-dog").exists());
     assert!(r.enhetsfil(TIMER).exists() && r.biljetter().len() == 1);
     r.dod();
@@ -692,7 +706,7 @@ fn stromavbrott_precis_efter_bytet() {
         std::fs::create_dir_all(&r.inst.mapp).unwrap();
         std::fs::write(r.inst.mapp.join("prov-do-efter-bytet"), b"").unwrap();
         assert!(matches!(r.sok(), ProgramLage::NyFinns { .. }));
-        r.u().uppdatera(NY).unwrap();
+        r.begar();
         r.tills(|_| r.inst.mapp.join("prov-dog").exists());
         assert_eq!(r.pa_plats(), NY);
         assert!(ladda(&r.tillstandsfil()).lage.pagar(), "läget hann inte bli \"väntar\"");
@@ -878,8 +892,7 @@ fn tillstandet_som_inte_gar_att_spara_stoppar_bytet() {
         assert!(matches!(r.sok(), ProgramLage::NyFinns { .. }));
         r.trogt.langsam.store(true, Ordering::SeqCst);
         let fore = r.u().klara_order();
-        r.tills(|_| r.u().delat.bild().is_some());
-        r.u().uppdatera(NY).unwrap();
+        r.begar();
         r.tills(|s| matches!(s.lage, ProgramLage::Pagar { steg: 2, .. }));
         // Härifrån går filen inte att skriva: där den nya filen skulle läggas ligger en mapp.
         let fil = if uppgifterna { r.bytesfil() } else { r.tillstandsfil() };
@@ -1076,7 +1089,7 @@ fn fel_signatur_aterspelad_lista_och_aldre_version() {
     assert!(r.u().uppdatera("0.1.0+202612040000").is_err());
     r.publicera(24, "0.1.0+202612040000", &program("0.1.0+202612040000"));
     let fore = r.u().klara_order();
-    r.u().uppdatera(NY).unwrap();
+    r.begar();
     assert!(misslyckad(&r.vanta(fore)).contains("Sök igen"));
     orort(&r);
     // Listan har inget paket för den här sortens robot: ingenting att göra.
@@ -1132,7 +1145,7 @@ fn sparrarna_stoppar_fore_och_under_hamtningen() {
     r.tills(|s| s.sparrar.is_empty());
     r.trogt.langsam.store(true, Ordering::SeqCst);
     let fore = r.u().klara_order();
-    r.u().uppdatera(NY).unwrap();
+    r.begar();
     r.tills(|s| matches!(s.lage, ProgramLage::Pagar { steg: 2, .. }));
     assert!(r.u().pagar() && !r.u().sparrar_korning(), "under hämtningen går roboten att köra");
     *r.sparrar.lock().unwrap() = vec!["AKTIVERA är på. Stäng av den.".into()];
@@ -1174,8 +1187,7 @@ fn aktivera_under_en_trog_hamtning_avbryter_genast() {
     r.trogt.droppar.store(true, Ordering::SeqCst);
     assert!(matches!(r.sok(), ProgramLage::NyFinns { .. }));
     let fore = r.u().klara_order();
-    r.tills(|_| r.u().delat.bild().is_some());
-    r.u().uppdatera(NY).unwrap();
+    r.begar();
     r.tills(|s| matches!(s.lage, ProgramLage::Pagar { steg: 2, .. }));
     std::thread::sleep(Duration::from_millis(200));
     *r.sparrar.lock().unwrap() = vec!["AKTIVERA är på. Stäng av den.".into()];
@@ -1194,8 +1206,7 @@ fn hamtningen_slutar_nar_programmet_avslutas() {
     let mut r = Rigg::ny("trog-slut");
     r.trogt.droppar.store(true, Ordering::SeqCst);
     assert!(matches!(r.sok(), ProgramLage::NyFinns { .. }));
-    r.tills(|_| r.u().delat.bild().is_some());
-    r.u().uppdatera(NY).unwrap();
+    r.begar();
     r.tills(|s| matches!(s.lage, ProgramLage::Pagar { steg: 2, .. }));
     std::thread::sleep(Duration::from_millis(200));
     r.dod();
@@ -1317,7 +1328,7 @@ fn programmet_som_startar_om_mitt_i_hamtningen_har_inte_andrat_nagot() {
     let mut r = Rigg::ny("omstart-mitt-i");
     r.trogt.langsam.store(true, Ordering::SeqCst);
     assert!(matches!(r.sok(), ProgramLage::NyFinns { .. }));
-    r.u().uppdatera(NY).unwrap();
+    r.begar();
     r.tills(|s| matches!(s.lage, ProgramLage::Pagar { steg: 2, .. }));
     assert!(r.starta());
     let text = misslyckad(&r.status().lage);
