@@ -93,6 +93,7 @@ const SKRIVPROV_GALLER: Duration = Duration::from_secs(600);
 
 const TEXT_INGEN_PLATTFORM: &str = "Det finns inga färdiga program för den här robotens dator. Robotens program uppdateras av Mapro.";
 const TEXT_INGEN_TJANST: &str = "Robotens program körs inte som en tjänst (systemd), så ingenting skulle starta den nya versionen. Kontakta Mapro.";
+const TEXT_ANNAT_PROGRAM_PA_PLATS: &str = "Programfilen på robotens plats är inte programmet som kör (den har bytts utan att robotens program startats om). Starta om robotens program och försök igen.";
 const TEXT_KONTROLLERAR: &str = "Den nya versionen har startat. Roboten kontrollerar att den fungerar.";
 
 /// robotd:s egen kontroll av att den nya versionen fungerar, utöver det uppdateraren ser själv
@@ -1235,6 +1236,10 @@ impl Delat {
             if sha256_hex(&mal).as_deref() != Some(gammal_sha256.as_str()) {
                 return Err("Den sparade förra versionen är inte lik programmet på plats.".into());
             }
+            // (Programfilen kan ha bytts sedan provet ovan.)
+            if sha256_hex(&inst.korande).as_deref() != Some(gammal_sha256.as_str()) {
+                return Err(TEXT_ANNAT_PROGRAM_PA_PLATS.into());
+            }
             Ok(Byte {
                 version: version.to_string(),
                 fran: inst.version.clone(),
@@ -1251,6 +1256,16 @@ impl Delat {
                 mapp: inst.mapp.clone(),
             })
         };
+        // Den sparade förra versionen ska vara programmet som KÖR (granskningen 2026-12-04b,
+        // fynd 3): övervakaren kör den filen med `--aterstall-om-obekraftad` och lägger
+        // tillbaka den. Har en annan fil installerats för hand utan omstart är filen på plats
+        // något annat, kanske en version som inte kan återgången (då skulle klockan starta en
+        // andra robotd som root). Då blir uppdateringen inte av, och ingenting rörs.
+        let korande_sha256 = sha256_hex(&inst.korande);
+        if korande_sha256.is_none() || korande_sha256 != sha256_hex(&mal) {
+            stada();
+            return Err(orort(TEXT_ANNAT_PROGRAM_PA_PLATS.into()));
+        }
         let byte = forbered().map_err(|t| angra(self, t))?;
         // Uppgifterna om bytet ska bevisligen stå på disken innan något byts: utan dem kan
         // den nya versionen inte se att den är ny, och övervakaren har ingenting att lägga

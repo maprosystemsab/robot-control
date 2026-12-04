@@ -1453,3 +1453,21 @@ fn tjansten_ska_startas_om_varje_gang_programmet_slutar() {
         r.byt_in();
     }
 }
+
+#[test]
+fn den_sparade_forra_versionen_ar_programmet_som_kor() {
+    // Granskningen 2026-12-04b (fynd 3): den sparade förra versionen (`.gammal`, det övervakaren
+    // kör och lägger tillbaka) jämfördes med programfilen på disken, inte med programmet som
+    // kör. Är en annan fil installerad för hand utan omstart blir `.gammal` den filen, som kanske
+    // inte ens kan `--aterstall-om-obekraftad`: då startar klockan en andra robotd som root.
+    // Uppdateringen ska inte bli av, och ingenting ska ändras.
+    const HAND: &str = "0.1.0+202612020000";
+    let r = Rigg::ny("hand-utan-omstart");
+    skriv_program(&r.mal(), &program(HAND));
+    let text = misslyckad(&r.uppdatera());
+    assert!(text.contains("inte programmet som kör") && text.contains("Ingenting har ändrats"), "{text}");
+    assert_eq!(r.pa_plats(), HAND, "filen som installerades för hand ska ligga kvar");
+    assert!(!r.gammal().exists(), "ingen sparad förra version av fel program");
+    assert!(r.biljetter().is_empty() && !r.enhetsfil(TIMER).exists() && r.klocka().is_none(), "{:?}", r.biljetter());
+    assert!(!r.u().dags_att_avsluta() && !r.u().sparrar_korning());
+}
