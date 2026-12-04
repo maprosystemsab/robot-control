@@ -47,7 +47,7 @@ Ubuntu-dator, var du än är. Datorn och roboten pratar över ett eget krypterat
 ## Installera
 
 **Roboten är färdig och du ska bara köra den?**
-Följ **`~/Robotstyrning/program/dokument/installationsguide_kund.md`** (på kontorsdatorn; skickas till kunden), steg för steg med skärmtexter.
+Följ **`~/manualer-guider/Installationsguider/SentinAnt Lite/installationsguide_kund.md`** (på kontorsdatorn; skickas till kunden), steg för steg med skärmtexter.
 Kort version för en Ubuntu-dator (22.04 eller nyare):
 
 ```bash
@@ -82,7 +82,7 @@ program. Därefter sköter knappen uppdateringarna av SentinAnt Lite. RControlSt
 ingen knapp: den uppdateras fortfarande med kommandot ovan.
 
 **Bygger du en ny robot** (Raspberry Pi, styrkort, WireGuard-server)?
-Följ **`~/Robotstyrning/program/dokument/installationsguide.md`** (på kontorsdatorn; skickas till kunden). Kort sagt:
+Följ **`~/manualer-guider/Installationsguider/SentinAnt Lite/installationsguide.md`** (på kontorsdatorn; skickas till kunden). Kort sagt:
 
 | Skript | Körs på | Gör |
 |---|---|---|
