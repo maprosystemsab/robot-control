@@ -183,8 +183,10 @@ pub fn sparrar(l: &Lage, firmware: Option<&FirmwareStatus>) -> Vec<String> {
 /// styrkortet, snurrar en motor eller sparar inställningar. `sparrat` är
 /// `Programuppdaterare::sparrar_korning`. En förfrågan som inte görs besvaras här med
 /// [`TEXT_PROGRAM_BYTS`](relay_protocol::firmware::TEXT_PROGRAM_BYTS) och ger `None`; allt
-/// annat ges tillbaka och görs som vanligt (det som bara läser, och uppdateringarna själva).
+/// annat ges tillbaka och görs som vanligt (det som bara läser, autocentreringen av,
+/// sökningen efter ny firmware och uppdateringen av programmet själv).
 pub fn sparra_under_bytet(req: RobotRequest, sparrat: bool) -> Option<RobotRequest> {
+    use relay_protocol::firmware::FirmwareKommando;
     if !sparrat {
         return Some(req);
     }
@@ -200,9 +202,13 @@ pub fn sparra_under_bytet(req: RobotRequest, sparrat: bool) -> Option<RobotReque
         }
         // config.json skrivs om på plats: det ska inte hända när programmet kan dödas mitt i.
         RobotRequest::SaveVescProfile { respond_to, .. } => (respond_to, RobotMessage::ProgramSvar { ok: false, text: text() }),
-        // Har inget svar: den görs bara inte.
+        // Styrkortets firmware uppdateras eller återställs inte: det vägras här direkt, inte bara
+        // av en lägesbild som kan vara några sekunder gammal (granskningen 2026-12-04b, fynd 6).
+        RobotRequest::Firmware { kommando: FirmwareKommando::Uppdatera { .. } | FirmwareKommando::Aterstall, respond_to } => (respond_to, RobotMessage::FirmwareSvar { ok: false, text: text() }),
+        // Att slå AV autocentreringen stoppar något och går igenom. På har inget svar: den görs bara inte.
+        req @ RobotRequest::SetAutocenter { on: false } => return Some(req),
         RobotRequest::SetAutocenter { .. } => return None,
-        req @ (RobotRequest::ReadActuators { .. } | RobotRequest::ListDriveLogs { .. } | RobotRequest::GetDriveLog { .. } | RobotRequest::Firmware { .. } | RobotRequest::Program { .. }) => return Some(req),
+        req @ (RobotRequest::ReadActuators { .. } | RobotRequest::ListDriveLogs { .. } | RobotRequest::GetDriveLog { .. } | RobotRequest::Firmware { kommando: FirmwareKommando::Sok, .. } | RobotRequest::Program { .. }) => return Some(req),
     };
     let _ = till.try_send(svar);
     None
@@ -250,6 +256,9 @@ mod tester {
             ("skriva aktuatorer", Box::new(|| RobotRequest::WriteActuators { config: Default::default(), respond_to: t() })),
             ("VESC-skanning", Box::new(|| RobotRequest::ScanVescBus { respond_to: t() })),
             ("spara VESC-profilen", Box::new(|| RobotRequest::SaveVescProfile { profile: relay_protocol::VescProfileMsg { roller: Default::default() }, respond_to: t() })),
+            // Granskningen 2026-12-04b (fynd 6): skyddades förut bara av en upp till 5 s gammal lägesbild.
+            ("uppdatera styrkortet", Box::new(|| RobotRequest::Firmware { kommando: relay_protocol::firmware::FirmwareKommando::Uppdatera { version: "30.29".into() }, respond_to: t() })),
+            ("återställa styrkortet", Box::new(|| RobotRequest::Firmware { kommando: relay_protocol::firmware::FirmwareKommando::Aterstall, respond_to: t() })),
         ];
         for (namn, gor) in &vagras {
             // Utan spärr görs allt som vanligt, och ingenting svaras härifrån.
@@ -259,7 +268,7 @@ mod tester {
             assert!(sparra_under_bytet(gor(), true).is_none(), "{namn} ska inte göras medan programmet byts");
             let text = match rx.try_recv() {
                 Ok(RobotMessage::VescTestSpin { can_id: 28, ok: false, message }) => message,
-                Ok(RobotMessage::ActuatorError(text)) | Ok(RobotMessage::ProgramSvar { ok: false, text }) => text,
+                Ok(RobotMessage::ActuatorError(text)) | Ok(RobotMessage::ProgramSvar { ok: false, text }) | Ok(RobotMessage::FirmwareSvar { ok: false, text }) => text,
                 annat => panic!("{namn}: {annat:?}"),
             };
             assert_eq!(text, TEXT_PROGRAM_BYTS, "{namn}");
@@ -269,9 +278,11 @@ mod tester {
         assert!(sparra_under_bytet(RobotRequest::ScanVescBus { respond_to: t() }, true).is_none());
         assert!(matches!(rx.try_recv(), Ok(RobotMessage::ProgramSvar { ok: false, .. })));
         assert!(matches!(rx.try_recv(), Ok(RobotMessage::VescBusResult(l)) if l.is_empty()));
-        // Autocentreringen har inget svar: den görs bara inte.
+        // Autocentreringen har inget svar: den görs bara inte. Att slå AV den stoppar något och
+        // går igenom (granskningen 2026-12-04b, fynd 6).
         assert!(sparra_under_bytet(RobotRequest::SetAutocenter { on: true }, true).is_none());
         assert!(sparra_under_bytet(RobotRequest::SetAutocenter { on: true }, false).is_some());
+        assert!(sparra_under_bytet(RobotRequest::SetAutocenter { on: false }, true).is_some(), "autocentreringen ska gå att slå av också under bytet");
         assert!(rx.try_recv().is_err());
         // Det som bara läser, och uppdateringarna själva, går alltid igenom.
         let gar_igenom: Vec<(&str, Gor)> = vec![
