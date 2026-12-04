@@ -207,17 +207,36 @@ fn ladda(fil: &Path) -> Sparat {
     std::fs::read(fil).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
 }
 
-/// Skriver tillståndet i ett steg (ny fil, sedan `rename`) och ser till att det ligger på disken.
-fn spara(fil: &Path, s: &Sparat) {
-    let Some(mapp) = fil.parent() else { return };
-    let _ = std::fs::create_dir_all(mapp);
-    let tmp = fil.with_extension("json.ny");
-    let skrivet = serde_json::to_vec_pretty(s).map_err(|e| e.to_string()).and_then(|b| {
-        let mut f = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
-        f.write_all(&b).and_then(|_| f.sync_all()).map_err(|e| e.to_string())
-    });
-    if skrivet.is_ok() && std::fs::rename(&tmp, fil).is_ok() {
-        synka_mapp(mapp);
+/// Skriver `data` till `fil` i ett steg (ny fil bredvid, sedan `rename`), ser till att det
+/// ligger på disken och läser tillbaka filen: `Ok` betyder att just det här innehållet står där.
+fn skriv_sakert(fil: &Path, data: &[u8]) -> Result<(), String> {
+    let mapp = fil.parent().ok_or_else(|| format!("{} har ingen mapp", fil.display()))?;
+    std::fs::create_dir_all(mapp).map_err(|e| format!("{} går inte att skapa: {e}", mapp.display()))?;
+    let tmp = bredvid(fil, "ny");
+    let skrivet = std::fs::File::create(&tmp).and_then(|mut f| f.write_all(data).and_then(|()| f.sync_all())).and_then(|()| std::fs::rename(&tmp, fil));
+    if let Err(e) = skrivet {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("{} går inte att skriva: {e}", fil.display()));
+    }
+    synka_mapp(mapp);
+    match std::fs::read(fil) {
+        Ok(last) if last == data => Ok(()),
+        Ok(_) => Err(format!("{} har inte det innehåll som skrevs", fil.display())),
+        Err(e) => Err(format!("{} går inte att läsa tillbaka: {e}", fil.display())),
+    }
+}
+
+/// Skriver tillståndet (se [`skriv_sakert`]). `Err` = det står inte på disken.
+fn spara(fil: &Path, s: &Sparat) -> Result<(), String> {
+    let data = serde_json::to_vec_pretty(s).map_err(|e| format!("tillståndet går inte att skriva som text: {e}"))?;
+    skriv_sakert(fil, &data)
+}
+
+/// Skriver tillståndet där det inte är avgörande att det lyckas (läget som visas för föraren):
+/// ett fel sägs i loggen, och den som läser filen sedan klarar att den är äldre.
+fn spara_om_det_gar(fil: &Path, s: &Sparat) {
+    if let Err(t) = spara(fil, s) {
+        eprintln!("robotprogram: TILLSTÅNDET GICK INTE ATT SPARA: {t}");
     }
 }
 
@@ -378,7 +397,7 @@ fn slutfor_atergang(fil: &Path) -> Option<Byte> {
         },
     };
     logga(&byte.mapp, &format!("{}: återgången avgjord: {:?}", byte.komponent, s.lage));
-    spara(fil, &s);
+    spara_om_det_gar(fil, &s);
     let _ = std::fs::remove_file(bredvid(&byte.mal, "ny"));
     let _ = std::fs::remove_file(&b.aterstalls);
     synka_mapp(&byte.mapp);
@@ -395,7 +414,7 @@ fn slutfor_bekraftelse(fil: &Path) -> Option<Byte> {
         s.lage = ProgramLage::Klar { version: byte.version.clone(), fran: byte.fran.clone() };
         s.avvisad = None;
         logga(&byte.mapp, &format!("{}: version {} är bekräftad (förut {}).", byte.komponent, byte.version, byte.fran));
-        spara(fil, &s);
+        spara_om_det_gar(fil, &s);
         pagarfil(&byte.rot, false);
     }
     let _ = std::fs::remove_file(&b.bekraftas);
@@ -497,7 +516,7 @@ impl Delat {
         let mut i = self.inre.lock().unwrap();
         i.sparat.lage = ProgramLage::Pagar { version: version.to_string(), steg, steg_antal: STEG_ANTAL, text: text.to_string(), procent };
         if pa_disk && !self.slut.load(Ordering::SeqCst) {
-            spara(&self.fil, &i.sparat);
+            spara_om_det_gar(&self.fil, &i.sparat);
         }
     }
 
@@ -644,7 +663,7 @@ impl Delat {
             i.sparat.listans_datum = d;
         }
         i.sparat.lage = lage;
-        spara(&self.fil, &i.sparat);
+        spara_om_det_gar(&self.fil, &i.sparat);
     }
 
     fn sok_inre(&self) -> (ProgramLage, Option<Erbjudande<Version>>, Option<String>) {
@@ -757,7 +776,7 @@ impl Delat {
                 return;
             }
             i.sparat.lage = ProgramLage::Pagar { version: version.to_string(), steg: 1, steg_antal: STEG_ANTAL, text: "Kontrollerar att roboten står still och är redo".into(), procent: None };
-            spara(&self.fil, &i.sparat);
+            spara_om_det_gar(&self.fil, &i.sparat);
         }
         pagarfil(&self.inst.rot, true);
         logga(&self.inst.mapp, &format!("{}: uppdateringen till {version} börjar (nu {}).", self.inst.komponent, self.inst.version));
@@ -771,7 +790,7 @@ impl Delat {
                 let mut i = self.inre.lock().unwrap();
                 i.erbjudande = None;
                 i.sparat.lage = ProgramLage::Misslyckad { version: version.to_string(), text };
-                spara(&self.fil, &i.sparat);
+                spara_om_det_gar(&self.fil, &i.sparat);
                 pagarfil(&self.inst.rot, false);
             }
         }
@@ -874,10 +893,16 @@ impl Delat {
             })
         };
         let byte = forbered().map_err(|t| angra(self, t))?;
-        {
+        // Uppgifterna om bytet ska bevisligen stå på disken innan något byts: utan dem kan
+        // den nya versionen inte se att den är ny, och övervakaren har ingenting att lägga
+        // tillbaka. Går de inte att skriva (och läsa tillbaka) byts ingenting.
+        let sparat = {
             let mut i = self.inre.lock().unwrap();
-            i.sparat.byte = Some(byte);
-            spara(&self.fil, &i.sparat);
+            let forra = i.sparat.byte.replace(byte);
+            spara(&self.fil, &i.sparat).inspect_err(|_| i.sparat.byte = forra)
+        };
+        if let Err(t) = sparat {
+            return Err(angra(self, format!("Tillståndet gick inte att spara ({t}).")));
         }
         if let Err(e) = std::fs::File::create(&b.vantar).and_then(|f| f.sync_all()) {
             return Err(angra(self, format!("Tillståndet gick inte att spara ({e}).")));
@@ -915,7 +940,7 @@ impl Delat {
             let mut i = self.inre.lock().unwrap();
             i.erbjudande = None;
             i.sparat.lage = ProgramLage::Vantar { version: version.to_string(), fran: inst.version.clone(), text: "Den nya versionen ligger på plats. Roboten startar om sitt program.".into() };
-            spara(&self.fil, &i.sparat);
+            spara_om_det_gar(&self.fil, &i.sparat);
         }
         stada();
         self.avsluta.store(true, Ordering::SeqCst);
@@ -1023,7 +1048,7 @@ impl Programuppdaterare {
         } else if b.vantar.exists() && jag_ar_ny {
             if let Some(byte) = &s.byte {
                 s.lage = ProgramLage::Vantar { version: byte.version.clone(), fran: byte.fran.clone(), text: TEXT_KONTROLLERAR.into() };
-                spara(&fil, &s);
+                spara_om_det_gar(&fil, &s);
                 pagarfil(&inst.rot, true);
                 vantar_som_ny = true;
             }
@@ -1051,7 +1076,7 @@ impl Programuppdaterare {
                 _ => ProgramLage::Vilar,
             };
             if s.lage != fore {
-                spara(&fil, &s);
+                spara_om_det_gar(&fil, &s);
             }
         }
         let delat = Arc::new(Delat {

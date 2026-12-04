@@ -378,7 +378,7 @@ fn hela_varvet_ny_version_bekraftas() {
     assert!(r.u().uppdatera(NY).is_err());
     // Byts programmet sedan för hand (installerat över SSH) gäller det gamla "klar" inte längre.
     let klar = ProgramLage::Klar { version: NY.into(), fran: GAMMAL.into() };
-    spara(&r.tillstandsfil(), &Sparat { lage: klar, ..ladda(&r.tillstandsfil()) });
+    spara(&r.tillstandsfil(), &Sparat { lage: klar, ..ladda(&r.tillstandsfil()) }).unwrap();
     skriv_program(&r.mal(), &program("0.1.0+202612050000"));
     assert!(r.starta());
     assert_eq!((r.status().version.as_str(), r.status().lage), ("0.1.0+202612050000", ProgramLage::Vilar));
@@ -679,6 +679,44 @@ fn utan_overvakare_byts_ingenting() {
     orort(&r);
     assert!(!r.gammal().exists() && !PathBuf::from(format!("{}.ny", r.mal().display())).exists());
     assert!(misslyckad(&ladda(&r.tillstandsfil()).lage).contains("Ingenting har ändrats"));
+}
+
+#[test]
+fn tillstandet_som_inte_gar_att_spara_stoppar_bytet() {
+    // Går tillståndet inte att skriva strax före bytet får ingenting bytas: utan det vet varken
+    // den nya versionen eller övervakaren vad som ska bekräftas eller läggas tillbaka.
+    let r = Rigg::ny("osparat");
+    assert!(matches!(r.sok(), ProgramLage::NyFinns { .. }));
+    r.langsam.store(true, Ordering::SeqCst);
+    let fore = r.u().klara_order();
+    r.tills(|_| r.u().delat.bild().is_some());
+    r.u().uppdatera(NY).unwrap();
+    r.tills(|s| matches!(s.lage, ProgramLage::Pagar { steg: 2, .. }));
+    // Härifrån går tillståndsfilen inte att skriva: där den nya filen skulle läggas ligger en mapp.
+    std::fs::create_dir_all(r.tillstandsfil().with_extension("json.ny").join("hinder")).unwrap();
+    let text = misslyckad(&r.vanta(fore));
+    assert!(text.contains("Tillståndet gick inte att spara") && text.contains("Ingenting har ändrats"), "{text}");
+    orort(&r);
+    assert!(!PathBuf::from(format!("{}.ny", r.mal().display())).exists());
+    assert!(!r.systemctl().iter().any(|a| a.starts_with("enable")), "övervakaren ska inte ha startats: {:?}", r.systemctl());
+}
+
+#[test]
+fn sparningen_sager_till_nar_den_inte_gar() {
+    let d = std::env::temp_dir().join(format!("robotuppdatering-spara-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&d);
+    std::fs::create_dir_all(&d).unwrap();
+    let fil = d.join("program-x.json");
+    let s = Sparat { lage: ProgramLage::Aktuell, listans_datum: "2026-12-04".into(), ..Default::default() };
+    spara(&fil, &s).unwrap();
+    assert_eq!(ladda(&fil).lage, ProgramLage::Aktuell);
+    assert!(!fil.with_extension("json.ny").exists(), "den tillfälliga filen ska inte ligga kvar");
+    // Mappen går inte att skapa (en fil ligger i vägen), och filen går inte att byta in (en mapp ligger där).
+    std::fs::write(d.join("fil"), b"").unwrap();
+    assert!(spara(&d.join("fil/program-x.json"), &s).is_err());
+    std::fs::create_dir_all(d.join("program-y.json/hinder")).unwrap();
+    assert!(spara(&d.join("program-y.json"), &s).is_err());
+    let _ = std::fs::remove_dir_all(&d);
 }
 
 #[test]
