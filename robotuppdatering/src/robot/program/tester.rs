@@ -1578,3 +1578,89 @@ fn en_kvarlamnad_aldre_kopia_skrivs_inte_over() {
     assert!(!forra.exists());
     assert_eq!(r.pa_plats(), NY);
 }
+
+// Säkerhetsgranskningen 2026-12-04 (följdfynd): spärren för en obekräftad version som blev kvar
+// ska aldrig gå öppen för att markeringen (`program-<paket>.obekraftad`) saknas, inte går att
+// läsa eller inte gick att skriva, eller för att programmet som kör inte gick att läsa.
+
+fn markering(r: &Rigg) -> PathBuf {
+    r.inst.mapp.join(format!("program-{PAKET}.obekraftad"))
+}
+
+/// En ny version som blev kvar obekräftad (den förra finns inte kvar). robotd:s egen kontroll
+/// går igenom när `godkand` är sann; `frisk` = huvudloopen går. `fore` körs strax före bytet.
+fn kvar_obekraftad(namn: &str, godkand: Arc<AtomicBool>, frisk: bool, fore: impl Fn(&Rigg)) -> Rigg {
+    let mut r = Rigg::med(namn, move |i| {
+        i.tidsgrans = Duration::from_secs(1);
+        i.egenkontroll = Some(Egenkontroll::ny(move || if godkand.load(Ordering::SeqCst) { Ok(()) } else { Err("config.json gick inte att tolka".into()) }));
+    });
+    r.byt_in();
+    std::fs::remove_file(r.gammal()).unwrap();
+    fore(&r);
+    r.frisk.store(frisk, Ordering::SeqCst);
+    assert!(r.starta());
+    r.tills(|s| !s.lage.vantar());
+    r
+}
+
+#[test]
+fn obekraftad_utan_markering_men_med_laget_ar_sparrad() {
+    // Markeringen saknas (skrevs aldrig, eller togs bort), men läget säger fortfarande att
+    // uppdateringen till just den här versionen misslyckades: spärrad, och markeringen skrivs.
+    let mut r = kvar_obekraftad("markering-saknas", Arc::new(AtomicBool::new(false)), true, |_| {});
+    std::fs::remove_file(markering(&r)).unwrap();
+    assert!(r.starta());
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(r.u().sparrar_korning(), "utan markering men med läget Misslyckad ska körningen vara spärrad");
+    assert_eq!(std::fs::read_to_string(markering(&r)).ok(), sha256_hex(&r.inst.korande), "markeringen ska skrivas igen");
+}
+
+#[test]
+fn obekraftad_med_olaslig_markering_ar_sparrad() {
+    // Markeringen går inte att läsa (här: en mapp), och läget säger ingenting längre: spärrad,
+    // också om robotd:s egen kontroll går igenom.
+    let godkand = Arc::new(AtomicBool::new(false));
+    let mut r = kvar_obekraftad("markering-olaslig", godkand.clone(), true, |_| {});
+    std::fs::remove_file(markering(&r)).unwrap();
+    std::fs::create_dir_all(markering(&r).join("olaslig")).unwrap();
+    assert_eq!(r.sok(), ProgramLage::Aktuell);
+    godkand.store(true, Ordering::SeqCst);
+    assert!(r.starta());
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(r.u().sparrar_korning(), "en markering som inte går att läsa ska räknas som spärrad");
+    std::fs::remove_dir_all(markering(&r)).unwrap();
+}
+
+#[test]
+fn obekraftad_som_inte_gar_att_markera_ar_sparrad() {
+    // Markeringen går inte att skriva när versionen blir kvar: spärrad, fast versionen bara inte
+    // blev frisk och robotd:s egen kontroll inte underkänner den.
+    let r = kvar_obekraftad("markering-oskrivbar", Arc::new(AtomicBool::new(true)), false, |r| {
+        std::fs::create_dir_all(PathBuf::from(format!("{}.ny", markering(r).display())).join("hinder")).unwrap();
+    });
+    assert!(!markering(&r).is_file());
+    assert!(r.u().sparrar_korning(), "går markeringen inte att skriva ska körningen vara spärrad");
+}
+
+#[test]
+fn markeringen_tas_inte_bort_nar_programmet_som_kor_inte_gar_att_lasa() {
+    // Programmet som kör går inte att läsa (kontrollsumman kan inte räknas fram): markeringen
+    // ska vara kvar, och körningen spärrad. Den tas bara bort när summan räknats fram och skiljer.
+    let mut r = kvar_obekraftad("korande-olasligt", Arc::new(AtomicBool::new(true)), false, |_| {});
+    assert!(markering(&r).is_file());
+    r.frisk.store(true, Ordering::SeqCst);
+    assert_eq!(r.sok(), ProgramLage::Aktuell);
+    r.dod();
+    let mut inst = r.inst.clone();
+    inst.version = NY.into();
+    inst.korande = r.d.join("finns-inte");
+    let u = Programuppdaterare::starta(inst);
+    std::thread::sleep(Duration::from_millis(400));
+    assert!(markering(&r).is_file(), "markeringen ska inte tas bort på ett läsfel");
+    assert!(u.sparrar_korning(), "går programmet som kör inte att läsa ska körningen vara spärrad");
+    drop(u);
+    // Ett annat program (versionen är ersatt): då tas markeringen bort.
+    skriv_program(&r.mal(), &program("0.1.0+202612050000"));
+    assert!(r.starta());
+    assert!(!markering(&r).exists() && !r.u().sparrar_korning());
+}

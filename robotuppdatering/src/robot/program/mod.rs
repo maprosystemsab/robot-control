@@ -724,6 +724,10 @@ struct Delat {
     obekraftad: AtomicBool,
     /// robotd:s egen kontroll underkänner den obekräftade versionen: körningen är spärrad.
     underkand: AtomicBool,
+    /// Körningen är spärrad oavsett den egna kontrollen: markeringen för en obekräftad version
+    /// gick inte att skriva eller läsa, eller programmet som kör gick inte att läsa. Det går då
+    /// inte att veta att spärren får släppas (den ska aldrig gå öppen på ett fel).
+    sparr_fast: AtomicBool,
 }
 
 /// Uppdateringen av robotens eget program. Skapas en gång av robotd.
@@ -1417,6 +1421,12 @@ impl Delat {
         byte.overvakare().avrusta();
         // Ligger den förra versionen på plats ska det här programmet inte köra vidare.
         let tillbaka = sha256_hex(&byte.mal).as_deref() == Some(byte.gammal_sha256.as_str());
+        if !tillbaka && std::fs::read(obekraftad_fil(&self.fil)).ok().as_deref() != Some(byte.ny_sha256.as_bytes()) {
+            // Markeringen gick inte att spara: efter en omstart vore spärren då bara beroende av
+            // läget. Körningen spärras tills vidare, oavsett den egna kontrollen.
+            self.sparr_fast.store(true, Ordering::SeqCst);
+            logga(&self.inst.mapp, &format!("{}: version {} är inte bekräftad och markeringen om det gick inte att spara: körningen är spärrad.", self.inst.komponent, byte.version));
+        }
         if !tillbaka {
             // Den nya versionen blir kvar utan att ha bekräftats (granskningen 2026-12-04b,
             // fynd 7). Underkänner robotd:s egen kontroll den (på Lite t.ex. en config.json som
@@ -1535,19 +1545,54 @@ impl Programuppdaterare {
             }
         };
         // Är det här en ny version som blev kvar obekräftad när den förra inte gick att lägga
-        // tillbaka? Det står i markeringen (inte i läget, som kan ha skrivits om): då är
-        // körningen spärrad tills robotd:s egen kontroll gått igenom (se [`Delat::avgor_sjalv`]).
-        // En markering för ett annat program (versionen är ersatt) tas bort.
-        let obekraftad = match std::fs::read(obekraftad_fil(&fil)) {
-            Ok(sha) => {
-                let galler = sha256_hex(&inst.korande).is_some_and(|jag| jag.as_bytes() == sha.as_slice());
-                if !galler {
-                    let _ = std::fs::remove_file(obekraftad_fil(&fil));
-                }
-                galler
+        // tillbaka? Då är körningen spärrad tills robotd:s egen kontroll gått igenom (se
+        // [`Delat::avgor_sjalv`]). Det står i markeringen, som inte skrivs om som läget gör; och
+        // som reserv i läget (Misslyckad för just den här versionen, ingenting väntar), och då
+        // skrivs markeringen. Ett fel tolkas aldrig som fritt (säkerhetsgranskningen 2026-12-04):
+        // en markering som inte går att läsa, eller ett program som kör och inte går att läsa,
+        // ger spärr oavsett den egna kontrollen, och markeringen tas bort bara när programmet som
+        // kör bevisligen är ett annat (versionen är ersatt).
+        let mut sparr_fast = false;
+        let markering = obekraftad_fil(&fil);
+        let jag = sha256_hex(&inst.korande);
+        let markerad = match std::fs::read(&markering) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+            Err(e) => {
+                logga(&inst.mapp, &format!("{}: MARKERINGEN {} GÅR INTE ATT LÄSA ({e}). Körningen är spärrad.", inst.komponent, markering.display()));
+                sparr_fast = true;
+                true
             }
-            Err(_) => false,
+            Ok(innehall) => {
+                let sha = std::str::from_utf8(&innehall).ok().map(str::trim).filter(|t| t.len() == 64 && t.bytes().all(|c| c.is_ascii_hexdigit()));
+                match (sha, jag.as_deref()) {
+                    (Some(sha), Some(jag)) if sha == jag => true,
+                    (Some(_), Some(_)) => {
+                        let _ = std::fs::remove_file(&markering);
+                        false
+                    }
+                    (Some(_), None) => {
+                        logga(&inst.mapp, &format!("{}: programmet som kör ({}) går inte att läsa, så det går inte att se om markeringen {} gäller det. Körningen är spärrad.", inst.komponent, inst.korande.display(), markering.display()));
+                        sparr_fast = true;
+                        true
+                    }
+                    (None, _) => {
+                        logga(&inst.mapp, &format!("{}: MARKERINGEN {} ÄR SKADAD. Körningen är spärrad; ta bort filen för hand när versionen är kontrollerad.", inst.komponent, markering.display()));
+                        sparr_fast = true;
+                        true
+                    }
+                }
+            }
         };
+        let enligt_laget = jag_ar_ny
+            && !(b.vantar.exists() || b.aterstalls.exists() || b.bekraftas.exists())
+            && matches!((&byte, &s.lage), (Some(x), ProgramLage::Misslyckad { version, .. }) if *version == x.version);
+        if enligt_laget && !markerad {
+            if let Err(fel) = skriv_sakert(&markering, jag.as_deref().unwrap_or_default().as_bytes()) {
+                logga(&inst.mapp, &format!("{}: MARKERINGEN ATT DEN HÄR VERSIONEN INTE ÄR BEKRÄFTAD GICK INTE ATT SPARA: {fel}. Körningen är spärrad.", inst.komponent));
+                sparr_fast = true;
+            }
+        }
+        let obekraftad = markerad || enligt_laget;
         // Uppgifterna om bytet, om det här är den nya versionen som väntar på att bekräftas.
         let mut vantande = None;
         let mut avsluta = false;
@@ -1634,6 +1679,7 @@ impl Programuppdaterare {
             tjanst: Mutex::new(None),
             obekraftad: AtomicBool::new(obekraftad),
             underkand: AtomicBool::new(obekraftad),
+            sparr_fast: AtomicBool::new(sparr_fast),
         });
         let (tx, rx) = mpsc::channel();
         let d = delat.clone();
@@ -1693,7 +1739,7 @@ impl Programuppdaterare {
     /// Också en ny version som blev kvar utan att ha bekräftats, så länge robotd:s egen kontroll
     /// underkänner den.
     pub fn sparrar_korning(&self) -> bool {
-        if self.delat.avsluta.load(Ordering::SeqCst) || self.delat.underkand.load(Ordering::SeqCst) {
+        if self.delat.avsluta.load(Ordering::SeqCst) || self.delat.underkand.load(Ordering::SeqCst) || self.delat.sparr_fast.load(Ordering::SeqCst) {
             return true;
         }
         let i = self.delat.inre.lock().unwrap();
