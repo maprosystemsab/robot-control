@@ -57,6 +57,17 @@ impl Kortet for Lats {
     }
 }
 
+/// Provets mapp tas bort när provet gått igenom (den ligger kvar efter ett prov som fallit,
+/// för felsökningen). Varje rigg har en eller två megabyte (kortets flashminne som fil), och
+/// proven körs ofta: utan städningen fylldes /tmp med flera gigabyte (sett 2026-12-04).
+impl Drop for Rigg {
+    fn drop(&mut self) {
+        if !std::thread::panicking() {
+            let _ = std::fs::remove_dir_all(&self.d);
+        }
+    }
+}
+
 struct Rigg {
     d: PathBuf,
     filer: Filer,

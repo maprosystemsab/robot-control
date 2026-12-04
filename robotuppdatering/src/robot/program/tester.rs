@@ -384,6 +384,21 @@ exit 0
     }
 }
 
+/// Provets mapp tas bort när provet gått igenom (den ligger kvar efter ett prov som fallit,
+/// för felsökningen). Varje rigg är en halv megabyte, och proven körs ofta: utan städningen
+/// fylldes /tmp med flera gigabyte (sett 2026-12-04, disken var nästan full).
+impl Drop for Rigg {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            return;
+        }
+        // "Programmet" stoppas först, och dess tråd hinner göra klart sitt varv.
+        self.p = None;
+        std::thread::sleep(VARV * 3);
+        let _ = std::fs::remove_dir_all(&self.d);
+    }
+}
+
 fn skriv_program(fil: &Path, innehall: &[u8]) {
     std::fs::write(fil, innehall).unwrap();
     std::fs::set_permissions(fil, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
