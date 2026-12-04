@@ -820,16 +820,19 @@ impl Delat {
     }
 
     /// Som [`Self::fasta_hinder`]; med `prova_nu` görs skrivprovet om oavsett hur färskt det är.
+    ///
+    /// Inget lås hålls medan hindren tas fram, och aldrig två lås samtidigt (granskningen
+    /// 2026-12-04b, fynd 1 och 5): statusen från huvudloopen ska varken kunna låsa sig mot
+    /// kontrollen av tjänsten eller vänta på minneskortet medan skrivprovet görs.
     fn fasta_hinder_med(&self, prova_nu: bool) -> Vec<String> {
-        // Svaret om tjänsten läses (och låset släpps) INNAN låset om hindren tas: kontrollen av
-        // tjänsten tar dem i den ordningen (se [`Self::kontrollera_tjansten`]).
-        let tjanst = self.tjanst.lock().unwrap().clone();
-        let mut f = self.forutsattningar.lock().unwrap();
-        if let (false, Some((nar, h))) = (prova_nu, &*f) {
-            if nar.elapsed() < FORUTSATTNINGAR_GALLER {
-                return h.clone();
+        if !prova_nu {
+            if let Some((nar, h)) = &*self.forutsattningar.lock().unwrap() {
+                if nar.elapsed() < FORUTSATTNINGAR_GALLER {
+                    return h.clone();
+                }
             }
         }
+        let tjanst = self.tjanst.lock().unwrap().clone();
         let mut h = Vec::new();
         if self.inst.plattform.is_none() {
             h.push(TEXT_INGEN_PLATTFORM.to_string());
@@ -855,34 +858,33 @@ impl Delat {
         // Går det att skriva där det behövs? Provet skriver en fil, så det görs sällan, och bara
         // när det begärs (`prova_nu`, från uppdateringens tråd, som också förnyar det när det
         // blivit gammalt). Den som bara frågar efter statusen får det senaste svaret.
-        let mut s = self.skrivprov.lock().unwrap();
-        let skriv = match &*s {
-            Some((_, hinder)) if !prova_nu => hinder.clone(),
-            None if !prova_nu => Vec::new(),
-            _ => {
-                // Provet skriver en fil (och väntar på minneskortet): aldrig från huvudloopens
-                // tråd, som frågar efter statusen.
-                #[cfg(test)]
-                assert_eq!(std::thread::current().name(), Some("programuppdatering"), "skrivprovet ska bara göras i uppdateringens tråd");
-                let skrivbar = |mapp: &Path| {
-                    let prov = mapp.join(format!(".robotprogram-skrivprov-{}", std::process::id()));
-                    let gick = std::fs::create_dir_all(mapp).and_then(|()| std::fs::write(&prov, b"")).is_ok();
-                    let _ = std::fs::remove_file(&prov);
-                    gick
-                };
-                let mut hinder = Vec::new();
-                if malmapp.is_some_and(|m| !skrivbar(m)) {
-                    hinder.push(format!("Robotens program får inte skriva i {} (det ska köra som root). Kontakta Mapro.", malmapp.unwrap_or(Path::new("")).display()));
-                }
-                if !skrivbar(&self.inst.mapp) {
-                    hinder.push(format!("Robotens program får inte skriva i {}. Kontakta Mapro.", self.inst.mapp.display()));
-                }
-                *s = Some((Instant::now(), hinder.clone()));
-                hinder
+        let skriv = if prova_nu {
+            // Provet skriver en fil (och väntar på minneskortet): aldrig från huvudloopens
+            // tråd, som frågar efter statusen, och utan att något lås hålls under tiden.
+            #[cfg(test)]
+            assert_eq!(std::thread::current().name(), Some("programuppdatering"), "skrivprovet ska bara göras i uppdateringens tråd");
+            #[cfg(test)]
+            prov_parkera(&self.inst.mapp, "skrivprovet");
+            let skrivbar = |mapp: &Path| {
+                let prov = mapp.join(format!(".robotprogram-skrivprov-{}", std::process::id()));
+                let gick = std::fs::create_dir_all(mapp).and_then(|()| std::fs::write(&prov, b"")).is_ok();
+                let _ = std::fs::remove_file(&prov);
+                gick
+            };
+            let mut hinder = Vec::new();
+            if malmapp.is_some_and(|m| !skrivbar(m)) {
+                hinder.push(format!("Robotens program får inte skriva i {} (det ska köra som root). Kontakta Mapro.", malmapp.unwrap_or(Path::new("")).display()));
             }
+            if !skrivbar(&self.inst.mapp) {
+                hinder.push(format!("Robotens program får inte skriva i {}. Kontakta Mapro.", self.inst.mapp.display()));
+            }
+            *self.skrivprov.lock().unwrap() = Some((Instant::now(), hinder.clone()));
+            hinder
+        } else {
+            self.skrivprov.lock().unwrap().as_ref().map(|(_, hinder)| hinder.clone()).unwrap_or_default()
         };
         h.extend(skriv);
-        *f = Some((Instant::now(), h.clone()));
+        *self.forutsattningar.lock().unwrap() = Some((Instant::now(), h.clone()));
         h
     }
 

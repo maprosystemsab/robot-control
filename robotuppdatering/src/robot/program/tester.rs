@@ -1477,3 +1477,24 @@ fn den_sparade_forra_versionen_ar_programmet_som_kor() {
     assert!(r.biljetter().is_empty() && !r.enhetsfil(TIMER).exists() && r.klocka().is_none(), "{:?}", r.biljetter());
     assert!(!r.u().dags_att_avsluta() && !r.u().sparrar_korning());
 }
+
+#[test]
+fn statusen_vantar_inte_pa_skrivprovet() {
+    // Granskningen 2026-12-04b (fynd 5): skrivprovet (en fil skrivs, och det väntar på
+    // minneskortet) gjordes medan låset om de fasta hindren hölls, och statusen från
+    // huvudloopen väntade då på minneskortet. Här står uppdateringens tråd stilla mitt i
+    // skrivprovet (när robotd startar), och statusen ska ändå komma direkt.
+    let mut r = Rigg::ny("skrivprov-las");
+    let parkera = r.inst.mapp.join("prov-parkera-skrivprovet");
+    std::fs::write(&parkera, b"").unwrap();
+    assert!(r.starta());
+    vanta_parkerad(&r, "skrivprovet");
+    let status = status_i_annan_trad(&r);
+    let svar = status.recv_timeout(Duration::from_secs(2));
+    std::fs::remove_file(&parkera).unwrap();
+    let s = svar.expect("statusen väntade på skrivprovet");
+    assert!(s.sparrar.is_empty(), "{:?}", s.sparrar);
+    // Skrivprovet blir klart och syns sedan i statusen som vanligt.
+    r.tills(|_| r.u().delat.skrivprov.lock().unwrap().is_some());
+    assert!(r.status().sparrar.is_empty());
+}
