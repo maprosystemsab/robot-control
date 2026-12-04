@@ -72,6 +72,9 @@ const VARV: Duration = Duration::from_millis(if cfg!(test) { 20 } else { 250 });
 pub const TIDSGRANS: Duration = Duration::from_secs(180);
 /// Så länge ska den nya versionen ha varit frisk utan avbrott innan den bekräftar.
 pub const FRISK_TID: Duration = Duration::from_secs(20);
+/// Så länge får hämtningen av programfilen ta, alla källor tillsammans. Filen är några tiotal
+/// megabyte; över en dålig mobillänk kan det ta flera minuter, men inte hur länge som helst.
+const HAMTNING_LANGST: Duration = Duration::from_secs(if cfg!(test) { 4 } else { 20 * 60 });
 /// Så ofta ses de fasta hindren över (för statusen).
 const FORUTSATTNINGAR_GALLER: Duration = Duration::from_secs(3);
 /// Så länge gäller ett prov av att det går att skriva bredvid programmet och i
@@ -591,6 +594,36 @@ pub fn aterstall_om_obekraftad(fil: &Path) -> bool {
     false
 }
 
+/// En pågående hämtning av programfilen: när den senast ska vara klar, och varför den avbröts.
+struct Hamtning {
+    senast: Instant,
+    /// Senaste gången spärrarna sågs över.
+    sparrar_sedda: std::cell::Cell<Instant>,
+    /// Orsaken, när hämtningen avbrutits härifrån (inte av ett nätfel).
+    avbruten: std::cell::RefCell<Option<String>>,
+}
+
+impl Hamtning {
+    fn ny() -> Hamtning {
+        Hamtning { senast: Instant::now() + HAMTNING_LANGST, sparrar_sedda: std::cell::Cell::new(Instant::now()), avbruten: Default::default() }
+    }
+
+    /// Tiden som är kvar. `None` = tiden är ute.
+    fn kvar(&self) -> Option<Duration> {
+        self.senast.checked_duration_since(Instant::now()).filter(|k| !k.is_zero())
+    }
+
+    /// Avbryter hämtningen med `orsak`. Felet som ges tillbaka går inte vidare till nästa källa.
+    fn avbryt(&self, orsak: String) -> Fel {
+        self.avbruten.borrow_mut().get_or_insert(orsak);
+        Fel::Fil("hämtningen avbröts".into())
+    }
+
+    fn for_lang_tid(&self) -> Fel {
+        self.avbryt(format!("Hämtningen av den nya versionen tog för lång tid (mer än {}) och avbröts.", tidstext(HAMTNING_LANGST.as_secs())))
+    }
+}
+
 struct Inre {
     sparat: Sparat,
     /// Uppgifterna om bytet som väntar på att avgöras (den nya versionens kontroll läser dem).
@@ -771,6 +804,38 @@ impl Delat {
         h
     }
 
+    /// Får uppdateringen fortsätta? `Err` med orsaken om programmet håller på att avslutas,
+    /// något hindrar (föraren har slagit på AKTIVERA …) eller lägesbilden inte är färsk.
+    fn redo(&self) -> Result<Bild, String> {
+        if self.slut.load(Ordering::SeqCst) {
+            return Err(orort("Robotens program avslutades under uppdateringen.".into()));
+        }
+        let hinder = self.alla_hinder();
+        if !hinder.is_empty() {
+            return Err(orort(format!("Roboten är inte redo: {}", hinder.join(" "))));
+        }
+        self.bild().ok_or_else(|| orort("Roboten har inget färskt besked om sitt läge.".into()))
+    }
+
+    /// Får hämtningen fortsätta? Ses över mellan varje bit av filen: tiden, att programmet inte
+    /// håller på att avslutas, och (två gånger i sekunden) spärrarna.
+    fn hamtningen_far_fortsatta(&self, h: &Hamtning) -> Result<(), Fel> {
+        if h.avbruten.borrow().is_some() {
+            return Err(Fel::Fil("hämtningen avbröts".into()));
+        }
+        if self.slut.load(Ordering::SeqCst) {
+            return Err(h.avbryt(orort("Robotens program avslutades under uppdateringen.".into())));
+        }
+        if h.kvar().is_none() {
+            return Err(h.for_lang_tid());
+        }
+        if h.sparrar_sedda.get().elapsed() >= Duration::from_millis(500) {
+            h.sparrar_sedda.set(Instant::now());
+            self.redo().map_err(|t| h.avbryt(t))?;
+        }
+        Ok(())
+    }
+
     /// Allt som hindrar just nu.
     fn alla_hinder(&self) -> Vec<String> {
         let Some(bild) = self.bild() else { return vec!["Roboten har inget färskt besked om sitt läge. Försök igen om en stund.".into()] };
@@ -869,15 +934,26 @@ impl Delat {
         }
     }
 
-    /// Hämtar `adress` till `mal`, högst `storlek` byte.
-    fn hamta_fil(&self, adress: &str, mal: &Path, storlek: u64, version: Version) -> Result<(), Fel> {
+    /// Hämtar `adress` till `mal`, högst `storlek` byte. Hela hämtningen har en tidsgräns
+    /// (`h`), och mellan varje bit ses det över att den får fortsätta: en källa som lämnar
+    /// filen hur sakta som helst ska inte hålla uppdateringen igång.
+    fn hamta_fil(&self, adress: &str, mal: &Path, storlek: u64, version: Version, h: &Hamtning) -> Result<(), Fel> {
+        self.hamtningen_far_fortsatta(h)?;
+        // (En läsning som står helt still bryts som förut efter 30 s av `http()`, och räknas
+        // som ett nätfel: då provas nästa källa, om tiden och spärrarna medger det.)
         let svar = http().get(adress).call().map_err(natfel)?;
         let mut las = svar.into_reader();
         let mut fil = std::fs::File::create(mal).map_err(|e| Fel::Fil(e.to_string()))?;
-        let mut bit = vec![0u8; 64 * 1024];
+        // Små bitar, så att spärrarna ses över ofta också över en långsam länk.
+        let mut bit = vec![0u8; 16 * 1024];
         let (mut summa, mut visat) = (0u64, 101u8);
         loop {
-            let n = las.read(&mut bit).map_err(|e| Fel::Nat(e.to_string()))?;
+            self.hamtningen_far_fortsatta(h)?;
+            let n = match las.read(&mut bit) {
+                Ok(n) => n,
+                Err(_) if h.kvar().is_none() => return Err(h.for_lang_tid()),
+                Err(e) => return Err(Fel::Nat(e.to_string())),
+            };
             if n == 0 {
                 break;
             }
@@ -898,12 +974,12 @@ impl Delat {
     /// Hämtar programfilen i erbjudandet från `kalla` till `mal`. Har programmet en nyckel
     /// hämtas den krypterade kopian (`<fil>.krypt`) och öppnas; filen kontrolleras sedan mot
     /// listan som vanligt.
-    fn hamta_program(&self, kalla: &str, e: &Erbjudande<Version>, mal: &Path) -> Result<(), Fel> {
+    fn hamta_program(&self, kalla: &str, e: &Erbjudande<Version>, mal: &Path, h: &Hamtning) -> Result<(), Fel> {
         let Some(nyckel) = self.inst.nyckel else {
-            return self.hamta_fil(&format!("{kalla}{}", e.fil), mal, e.storlek, e.version);
+            return self.hamta_fil(&format!("{kalla}{}", e.fil), mal, e.storlek, e.version, h);
         };
         let krypterad = bredvid(mal, beskrivning::KRYPTERAD.trim_start_matches('.'));
-        let resultat = self.hamta_fil(&format!("{kalla}{}{}", e.fil, beskrivning::KRYPTERAD), &krypterad, e.storlek + beskrivning::KRYPT_TILLAGG, e.version).and_then(|()| {
+        let resultat = self.hamta_fil(&format!("{kalla}{}{}", e.fil, beskrivning::KRYPTERAD), &krypterad, e.storlek + beskrivning::KRYPT_TILLAGG, e.version, h).and_then(|()| {
             let data = std::fs::read(&krypterad).map_err(|e| Fel::Fil(e.to_string()))?;
             let klar = beskrivning::dekryptera(&nyckel, &data)?;
             let mut fil = std::fs::File::create(mal).map_err(|e| Fel::Fil(e.to_string()))?;
@@ -917,7 +993,13 @@ impl Delat {
     fn hamta_och_kontrollera(&self, e: &Erbjudande<Version>, plattform: &str, fil: &Path) -> Result<(), String> {
         let version = e.version;
         self.steg(version, 2, "Hämtar den nya versionen från servern", Some(0), true);
-        beskrivning::fran_nagon(&beskrivning::kallor(&self.inst.kalla), |kalla| self.hamta_program(kalla, e, fil)).map_err(|f| felfras(&f))?;
+        let h = Hamtning::ny();
+        let hamtat = beskrivning::fran_nagon(&beskrivning::kallor(&self.inst.kalla), |kalla| self.hamta_program(kalla, e, fil, &h));
+        // Avbruten härifrån (tiden, en spärr, programmet avslutas): det är orsaken, inte nätet.
+        if let Some(orsak) = h.avbruten.take() {
+            return Err(orsak);
+        }
+        hamtat.map_err(|f| felfras(&f))?;
         self.steg(version, 3, "Kontrollerar filen", None, true);
         beskrivning::kontrollera_fil(fil, e.storlek, &e.sha256).map_err(|f| felfras(&f))?;
         crate::program::kontrollera_elf(fil, plattform).map_err(|t| format!("Filen från servern går inte att använda: {t}."))?;
@@ -968,23 +1050,13 @@ impl Delat {
     }
 
     fn uppdatera_inre(&self, version: Version) -> Result<Slut, String> {
-        let redo = |d: &Delat| -> Result<Bild, String> {
-            if d.slut.load(Ordering::SeqCst) {
-                return Err(orort("Robotens program avslutades under uppdateringen.".into()));
-            }
-            let hinder = d.alla_hinder();
-            if !hinder.is_empty() {
-                return Err(orort(format!("Roboten är inte redo: {}", hinder.join(" "))));
-            }
-            d.bild().ok_or_else(|| orort("Roboten har inget färskt besked om sitt läge.".into()))
-        };
         let inst = &self.inst;
 
         // 1. Spärrarna (med ett färskt prov av att tjänsten är robotens egen och att det går
         //    att skriva där det behövs), och listan en gång till (den kan ha bytts sedan sökningen).
         self.kontrollera_tjansten();
         self.fasta_hinder_med(true);
-        redo(self)?;
+        self.redo()?;
         let plattform = inst.plattform.clone().ok_or_else(|| orort(TEXT_INGEN_PLATTFORM.into()))?;
         let mal = inst.malfil.clone().ok_or_else(|| orort("Roboten kan inte avgöra var dess eget program ligger.".into()))?;
         let enhet = inst.enhet.clone().ok_or_else(|| orort(TEXT_INGEN_TJANST.into()))?;
@@ -1017,7 +1089,7 @@ impl Delat {
         // 5. Roboten ska fortfarande stå still. Sedan förbereds bytet så att det går att
         //    ångra: den nya filen bredvid programmet, den gamla sparad, tillståndet på disken
         //    och övervakaren igång. Först därefter rörs programmet.
-        let bild = redo(self).inspect_err(|_| stada())?;
+        let bild = self.redo().inspect_err(|_| stada())?;
         // Läget ska gå att skriva: efter bytet ska utfallet kunna sägas där.
         let sparat = {
             let mut i = self.inre.lock().unwrap();
@@ -1094,7 +1166,7 @@ impl Delat {
         }
 
         // 6. Sista kontrollen, och bytet. Härifrån avgör bekräftelsen eller övervakaren.
-        redo(self).map_err(|t| angra(self, t))?;
+        self.redo().map_err(|t| angra(self, t))?;
         #[cfg(test)]
         if inst.mapp.join("prov-do-fore-bytet").exists() {
             // Bara i proven: "strömmen bröts" just här. Ingenting städas och ingenting sparas mer.

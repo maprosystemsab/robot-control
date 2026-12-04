@@ -19,8 +19,19 @@ const TIMER: &str = "robotprogram-aterstall-robotd-prov.timer";
 
 type Filer = Arc<Mutex<HashMap<String, Vec<u8>>>>;
 
-/// Uppdateringsmappen på en webbserver. Med `langsam` satt dröjer svaren på programfiler.
-fn server(filer: Filer, langsam: Arc<AtomicBool>) -> String {
+/// Hur provens webbserver beter sig med programfilerna (listan lämnas alltid direkt).
+#[derive(Default)]
+struct Trogt {
+    /// Svaret dröjer en halv sekund.
+    langsam: AtomicBool,
+    /// Filen droppar fram, en byte i taget: den blir aldrig klar inom rimlig tid.
+    droppar: AtomicBool,
+    /// Den som hämtade en droppande fil kopplade från innan den var klar.
+    slapptes: AtomicBool,
+}
+
+/// Uppdateringsmappen på en webbserver, se [`Trogt`].
+fn server(filer: Filer, trogt: Arc<Trogt>) -> String {
     let lyssnare = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let adress = format!("http://{}/p/", lyssnare.local_addr().unwrap());
     std::thread::spawn(move || {
@@ -30,10 +41,25 @@ fn server(filer: Filer, langsam: Arc<AtomicBool>) -> String {
             let n = strom.read(&mut buf).unwrap_or(0);
             let fraga = String::from_utf8_lossy(&buf[..n]).to_string();
             let namn = fraga.split_whitespace().nth(1).unwrap_or("").trim_start_matches("/p/").to_string();
-            if namn != MANIFESTFIL && langsam.load(Ordering::SeqCst) {
+            if namn != MANIFESTFIL && trogt.langsam.load(Ordering::SeqCst) {
                 std::thread::sleep(Duration::from_millis(500));
             }
             let svar = filer.lock().unwrap().get(&namn).cloned();
+            if let (Some(b), true) = (&svar, namn != MANIFESTFIL && trogt.droppar.load(Ordering::SeqCst)) {
+                // En egen tråd, så att servern kan svara andra under tiden.
+                let (b, trogt) = (b.clone(), trogt.clone());
+                std::thread::spawn(move || {
+                    let _ = strom.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", b.len()).as_bytes());
+                    for byte in b {
+                        if strom.write_all(&[byte]).and_then(|()| strom.flush()).is_err() {
+                            trogt.slapptes.store(true, Ordering::SeqCst);
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(50));
+                    }
+                });
+                continue;
+            }
             let _ = match svar {
                 Some(b) => strom.write_all(format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", b.len()).as_bytes()).and_then(|_| strom.write_all(&b)),
                 None => strom.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"),
@@ -96,7 +122,7 @@ impl Drop for Process {
 struct Rigg {
     d: PathBuf,
     filer: Filer,
-    langsam: Arc<AtomicBool>,
+    trogt: Arc<Trogt>,
     inst: Installning,
     /// Huvudloopen går (lägesbilder skickas).
     frisk: Arc<AtomicBool>,
@@ -167,8 +193,8 @@ exit 0
         .unwrap();
         std::fs::set_permissions(&systemctl, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
         let filer: Filer = Default::default();
-        let langsam = Arc::new(AtomicBool::new(false));
-        let kalla = server(filer.clone(), langsam.clone());
+        let trogt = Arc::new(Trogt::default());
+        let kalla = server(filer.clone(), trogt.clone());
         let lyssnare = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let mut inst = Installning {
             kalla,
@@ -191,7 +217,7 @@ exit 0
         let mut r = Rigg {
             d,
             filer,
-            langsam,
+            trogt,
             inst,
             frisk: Arc::new(AtomicBool::new(true)),
             kort_svarar: Arc::new(AtomicBool::new(true)),
@@ -773,7 +799,7 @@ fn tillstandet_som_inte_gar_att_spara_stoppar_bytet() {
     for (namn, uppgifterna) in [("osparat-lage", false), ("osparat-byte", true)] {
         let r = Rigg::ny(namn);
         assert!(matches!(r.sok(), ProgramLage::NyFinns { .. }));
-        r.langsam.store(true, Ordering::SeqCst);
+        r.trogt.langsam.store(true, Ordering::SeqCst);
         let fore = r.u().klara_order();
         r.tills(|_| r.u().delat.bild().is_some());
         r.u().uppdatera(NY).unwrap();
@@ -1027,7 +1053,7 @@ fn sparrarna_stoppar_fore_och_under_hamtningen() {
     // Föraren slår på AKTIVERA medan filen hämtas: uppdateringen avbryts, ingenting byts.
     r.sparrar.lock().unwrap().clear();
     r.tills(|s| s.sparrar.is_empty());
-    r.langsam.store(true, Ordering::SeqCst);
+    r.trogt.langsam.store(true, Ordering::SeqCst);
     let fore = r.u().klara_order();
     r.u().uppdatera(NY).unwrap();
     r.tills(|s| matches!(s.lage, ProgramLage::Pagar { steg: 2, .. }));
@@ -1038,11 +1064,68 @@ fn sparrarna_stoppar_fore_och_under_hamtningen() {
     orort(&r);
     // Utan färskt besked från huvudloopen börjar ingenting.
     r.sparrar.lock().unwrap().clear();
-    r.langsam.store(false, Ordering::SeqCst);
+    r.trogt.langsam.store(false, Ordering::SeqCst);
     assert!(matches!(r.sok(), ProgramLage::NyFinns { .. }));
     r.frisk.store(false, Ordering::SeqCst);
     std::thread::sleep(Duration::from_millis(BILD_FARSK.as_millis() as u64 + 100));
     assert!(r.u().uppdatera(NY).unwrap_err().contains("färskt besked"));
+}
+
+#[test]
+fn en_trog_kalla_haller_inte_uppdateringen_igang() {
+    // Källan svarar och lämnar filen, men så sakta att den aldrig blir klar. Varje läsning får
+    // sin byte i tid, så ingen enskild väntan löser ut: hela hämtningen har en egen tidsgräns.
+    let r = Rigg::ny("trog-kalla");
+    r.trogt.droppar.store(true, Ordering::SeqCst);
+    let start = Instant::now();
+    let text = misslyckad(&r.uppdatera());
+    assert!(text.contains("tog för lång tid") && text.contains("Ingenting har ändrats"), "{text}");
+    assert!(start.elapsed() < HAMTNING_LANGST + Duration::from_secs(4), "{:?}", start.elapsed());
+    orort(&r);
+    r.tills(|_| r.trogt.slapptes.load(Ordering::SeqCst));
+    assert_eq!(std::fs::read_dir(r.inst.mapp.join("program-hamtat").join(PAKET)).map(|l| l.count()).unwrap_or(0), 0, "den halva filen städas");
+    // En vanlig källa går bra direkt efteråt.
+    r.trogt.droppar.store(false, Ordering::SeqCst);
+    r.byt_in();
+}
+
+#[test]
+fn aktivera_under_en_trog_hamtning_avbryter_genast() {
+    // Föraren slår på AKTIVERA medan filen hämtas: uppdateringen avbryts då, inte först när
+    // hämtningen är klar (som kan dröja länge över en dålig länk).
+    let r = Rigg::ny("trog-aktivera");
+    r.trogt.droppar.store(true, Ordering::SeqCst);
+    assert!(matches!(r.sok(), ProgramLage::NyFinns { .. }));
+    let fore = r.u().klara_order();
+    r.tills(|_| r.u().delat.bild().is_some());
+    r.u().uppdatera(NY).unwrap();
+    r.tills(|s| matches!(s.lage, ProgramLage::Pagar { steg: 2, .. }));
+    std::thread::sleep(Duration::from_millis(200));
+    let start = Instant::now();
+    *r.sparrar.lock().unwrap() = vec!["AKTIVERA är på. Stäng av den.".into()];
+    let text = misslyckad(&r.vanta(fore));
+    assert!(text.contains("AKTIVERA") && text.contains("Ingenting har ändrats"), "{text}");
+    assert!(start.elapsed() < Duration::from_millis(1500), "avbrottet dröjde {:?}", start.elapsed());
+    orort(&r);
+}
+
+#[test]
+fn hamtningen_slutar_nar_programmet_avslutas() {
+    // robotd avslutas (eller uppdateraren släpps) mitt i en hämtning: tråden ska inte sitta
+    // kvar och hämta.
+    let mut r = Rigg::ny("trog-slut");
+    r.trogt.droppar.store(true, Ordering::SeqCst);
+    assert!(matches!(r.sok(), ProgramLage::NyFinns { .. }));
+    r.tills(|_| r.u().delat.bild().is_some());
+    r.u().uppdatera(NY).unwrap();
+    r.tills(|s| matches!(s.lage, ProgramLage::Pagar { steg: 2, .. }));
+    std::thread::sleep(Duration::from_millis(200));
+    r.dod();
+    let start = Instant::now();
+    while !r.trogt.slapptes.load(Ordering::SeqCst) {
+        assert!(start.elapsed() < Duration::from_millis(1500), "hämtningen fortsatte fast programmet avslutats");
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 #[test]
@@ -1153,7 +1236,7 @@ fn tjansten_ska_ha_robotens_program_som_huvudprocess() {
 #[test]
 fn programmet_som_startar_om_mitt_i_hamtningen_har_inte_andrat_nagot() {
     let mut r = Rigg::ny("omstart-mitt-i");
-    r.langsam.store(true, Ordering::SeqCst);
+    r.trogt.langsam.store(true, Ordering::SeqCst);
     assert!(matches!(r.sok(), ProgramLage::NyFinns { .. }));
     r.u().uppdatera(NY).unwrap();
     r.tills(|s| matches!(s.lage, ProgramLage::Pagar { steg: 2, .. }));
