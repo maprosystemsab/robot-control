@@ -1233,7 +1233,15 @@ impl Delat {
             // den nya byts in. (På ett filsystem utan länkar: en kopia.) En sparad version från
             // uppdateringen före ställs undan, och läggs tillbaka om det här försöket ångras.
             if gammal.exists() {
-                std::fs::rename(&gammal, &forra).map_err(|e| format!("Den äldre sparade versionen gick inte att ställa undan ({e})."))?;
+                let bara_en_kopia = forra.exists() && sha256_hex(&gammal).is_some_and(|g| sha256_hex(&mal).as_deref() == Some(g.as_str()));
+                if bara_en_kopia {
+                    // Ett avbrutet försök (där övervakaren inte gick att ta bort) lämnade den
+                    // verkliga förra versionen undanställd som `.forra`, och `.gammal` är bara en
+                    // kopia av programmet som kör: `.forra` behålls (granskningen 2026-12-04b, fynd 8).
+                    std::fs::remove_file(&gammal).map_err(|e| format!("Den äldre sparade versionen gick inte att ställa undan ({e})."))?;
+                } else {
+                    std::fs::rename(&gammal, &forra).map_err(|e| format!("Den äldre sparade versionen gick inte att ställa undan ({e})."))?;
+                }
             }
             if std::fs::hard_link(&mal, &gammal).is_err() {
                 std::fs::copy(&mal, &gammal).map_err(|e| format!("Den förra versionen gick inte att spara ({e})."))?;

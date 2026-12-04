@@ -1541,3 +1541,32 @@ fn en_ny_version_som_robotd_underkanner_blir_inte_korbar_utan_den_forra() {
     r.tills(|s| !s.lage.vantar());
     assert!(!r.u().sparrar_korning());
 }
+
+#[test]
+fn en_kvarlamnad_aldre_kopia_skrivs_inte_over() {
+    // Granskningen 2026-12-04b (fynd 8): ett avbrutet försök där övervakaren inte gick att ta
+    // bort lämnar `.gammal.forra` (den verkliga förra versionen) kvar, och `.gammal` är då bara
+    // en länk till programmet som kör. Nästa försök ställde undan `.gammal` som `.forra` och
+    // skrev över den verkliga förra versionen.
+    const NASTA: &str = "0.1.0+202612050000";
+    let mut r = Rigg::ny("forra-kvar");
+    let forra = PathBuf::from(format!("{}.forra", r.gammal().display()));
+    r.byt_in();
+    assert!(r.starta());
+    r.tills(|s| matches!(s.lage, ProgramLage::Klar { .. }));
+    assert_eq!(std::fs::read(r.gammal()).unwrap(), program(GAMMAL));
+    // Som efter ett avbrutet försök: den förra versionen undanställd, `.gammal` = programmet som kör.
+    std::fs::rename(r.gammal(), &forra).unwrap();
+    std::fs::hard_link(r.mal(), r.gammal()).unwrap();
+    // Nästa försök blir inte av (övervakaren startar inte): den förra versionen ska vara kvar som `.gammal`.
+    r.publicera(11, NASTA, &program(NASTA));
+    std::fs::write(r.d.join("fel_enable"), b"").unwrap();
+    assert!(matches!(r.sok(), ProgramLage::NyFinns { .. }));
+    let fore = r.u().klara_order();
+    r.tills(|_| r.u().delat.bild().is_some());
+    r.u().uppdatera(NASTA).unwrap();
+    assert!(misslyckad(&r.vanta(fore)).contains("övervakningen"));
+    assert_eq!(std::fs::read(r.gammal()).unwrap(), program(GAMMAL), "den verkliga förra versionen ska inte ha skrivits över");
+    assert!(!forra.exists());
+    assert_eq!(r.pa_plats(), NY);
+}
