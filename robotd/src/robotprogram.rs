@@ -24,6 +24,9 @@ pub const PAKET: &str = robotuppdatering::program::PAKET_LITE;
 
 /// Inställningar som bara behövs vid prov: på en riktig robot står ingenting av det här i
 /// config.json. Källan och mappen är firmwarens (`firmware.kalla`, `firmware.mapp`).
+///
+/// De gäller BARA i ett provbygge (byggt med provnyckeln), se [`installning`]: ett vanligt
+/// program använder dem inte, och säger det i loggen om de står i filen.
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(default)]
 pub struct ProgramConfig {
@@ -39,18 +42,24 @@ pub struct ProgramConfig {
     pub frisk_s: Option<u64>,
 }
 
-/// Startar uppdateraren. `bind_addr` är adressen robotd:s server lyssnar på: den nya
-/// versionen ska släppa in en riktig anslutning där innan den bekräftas. `config_fel` är
-/// orsaken om config.json inte gick att tolka (se [`egenkontroll`]).
-pub fn starta(cfg: &ProgramConfig, fw: &FirmwareConfig, bind_addr: &str, config_fel: Option<String>) -> Programuppdaterare {
+/// Uppdaterarens inställningar. `provbygge` = programmet är byggt med provnyckeln
+/// (`robotuppdatering::PROVBYGGE`): bara då gäller [`ProgramConfig`]. I ett vanligt program
+/// går varken systemctl, roten, tjänsten eller tiderna att ställa om från config.json
+/// (med `frisk_s: 0` hade en ny version bekräftats utan någon kontroll alls).
+fn installning(cfg: &ProgramConfig, fw: &FirmwareConfig, bind_addr: &str, provbygge: bool) -> Installning {
     let mut inst = Installning::ny(PAKET, VERSION);
     inst.styrport = Some(bind_addr.to_string());
-    inst.egenkontroll = Some(egenkontroll(bind_addr, config_fel));
     if let Some(k) = fw.kalla.as_deref().filter(|k| !k.trim().is_empty()) {
         inst.kalla = k.to_string();
     }
     if let Some(m) = &fw.mapp {
         inst.mapp = m.clone();
+    }
+    if !provbygge {
+        if cfg.systemctl.is_some() || cfg.enhet.is_some() || cfg.rot.is_some() || cfg.tidsgrans_s.is_some() || cfg.frisk_s.is_some() {
+            tracing::error!("\"program\" i config.json gäller bara provbyggen (byggda med provnyckeln) och används INTE: ta bort det ur filen.");
+        }
+        return inst;
     }
     if let Some(s) = &cfg.systemctl {
         tracing::warn!("Programuppdateringen använder {} i stället för systemctl (bara för prov).", s.display());
@@ -66,6 +75,14 @@ pub fn starta(cfg: &ProgramConfig, fw: &FirmwareConfig, bind_addr: &str, config_
     if let Some(s) = cfg.frisk_s {
         inst.frisk_tid = Duration::from_secs(s);
     }
+    inst
+}
+
+/// Startar uppdateraren. `bind_addr` är adressen robotd:s server lyssnar på: den nya
+/// versionen ska släppa in en riktig anslutning där innan den bekräftas (se [`egenkontroll`]).
+pub fn starta(cfg: &ProgramConfig, fw: &FirmwareConfig, bind_addr: &str, config_fel: Option<String>) -> Programuppdaterare {
+    let mut inst = installning(cfg, fw, bind_addr, robotuppdatering::PROVBYGGE);
+    inst.egenkontroll = Some(egenkontroll(bind_addr, config_fel));
     let u = Programuppdaterare::starta(inst);
     let s = u.status();
     if s.version_okand {
@@ -194,6 +211,31 @@ pub fn sparra_under_bytet(req: RobotRequest, sparrat: bool) -> Option<RobotReque
 #[cfg(test)]
 mod tester {
     use super::*;
+
+    /// Granskningen 2026-12-04 (fynd 8): provinställningarna lästes ur vanliga config.json
+    /// också i ett skarpt program.
+    #[test]
+    fn provinstallningarna_galler_bara_i_ett_provbygge() {
+        use robotuppdatering::robot::program::{FRISK_TID, TIDSGRANS};
+        let cfg = ProgramConfig { systemctl: Some("/tmp/latsas-systemctl".into()), enhet: Some("nagon-annan.service".into()), rot: Some("/tmp/annan-rot".into()), tidsgrans_s: Some(5), frisk_s: Some(0) };
+        let fw = FirmwareConfig::default();
+        // Ett vanligt program: ingenting av det gäller. Tjänsten läses ur systemet och tiderna är de fasta.
+        let skarp = installning(&cfg, &fw, "192.168.200.8:9000", false);
+        assert_eq!(skarp.systemctl, std::path::PathBuf::from("systemctl"));
+        assert_eq!(skarp.rot, std::path::PathBuf::from("/"));
+        assert_eq!(skarp.enhet, None);
+        assert_eq!((skarp.tidsgrans, skarp.frisk_tid), (TIDSGRANS, FRISK_TID));
+        assert_eq!((skarp.komponent.as_str(), skarp.styrport.as_deref()), (PAKET, Some("192.168.200.8:9000")));
+        // Ett provbygge (simulatorn, helhetsprovet): allt går att ställa om.
+        let prov = installning(&cfg, &fw, "192.168.200.8:9000", true);
+        assert_eq!(prov.systemctl, std::path::PathBuf::from("/tmp/latsas-systemctl"));
+        assert_eq!(prov.rot, std::path::PathBuf::from("/tmp/annan-rot"));
+        assert_eq!(prov.enhet.as_deref(), Some("nagon-annan.service"));
+        assert_eq!((prov.tidsgrans, prov.frisk_tid), (Duration::from_secs(5), Duration::ZERO));
+        // Utan inställningar är ett provbygge som ett vanligt program.
+        let tomt = installning(&ProgramConfig::default(), &fw, "192.168.200.8:9000", true);
+        assert_eq!((tomt.systemctl, tomt.rot, tomt.enhet, tomt.tidsgrans, tomt.frisk_tid), (skarp.systemctl, skarp.rot, None, TIDSGRANS, FRISK_TID));
+    }
 
     /// Granskningen 2026-12-04 (fynd 5): ingenting vägrades under bytet. Provsnurr, skrivning
     /// av aktuatorer m.m. kunde komma sekunderna runt omstarten.
