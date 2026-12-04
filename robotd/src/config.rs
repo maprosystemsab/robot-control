@@ -30,7 +30,7 @@ pub struct VescProfile {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default)] // Se load_or_default: saknade fält fylls från Default
+#[serde(default)] // Se RobotConfig::las: saknade fält fylls från Default
                    // istället för att hela filen kastas — viktigt för
                    // framtida fält som läggs till efter att ett SD-kort
                    // redan flashats med en äldre config.json.
@@ -270,10 +270,14 @@ impl RobotConfig {
         ids
     }
 
-    pub fn load_or_default(path: &Path) -> Self {
+    /// Läser inställningarna. Finns filen inte (första starten) gäller standardvärdena och
+    /// det är inget fel. Går filen inte att tolka gäller också standardvärdena, men då följer
+    /// orsaken med: den som startar robotd ska veta att inställningarna inte är robotens (en
+    /// ny version av robotd som startar så bekräftas aldrig, se `robotprogram::egenkontroll`).
+    pub fn las(path: &Path) -> (Self, Option<String>) {
         match std::fs::read_to_string(path) {
             Ok(s) => match serde_json::from_str(&s) {
-                Ok(cfg) => cfg,
+                Ok(cfg) => (cfg, None),
                 Err(e) => {
                     // VIKTIGT: utan den här loggraden skulle en config.json
                     // som saknar ett fält (t.ex. efter en uppgradering av
@@ -291,13 +295,13 @@ impl RobotConfig {
                          och starta om robotd.",
                         path = path
                     );
-                    RobotConfig::default()
+                    (RobotConfig::default(), Some(e.to_string()))
                 }
             },
             Err(_) => {
                 // Filen finns helt enkelt inte än (normalt vid första
                 // körning) — inget att larma om.
-                RobotConfig::default()
+                (RobotConfig::default(), None)
             }
         }
     }
@@ -311,6 +315,30 @@ impl RobotConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Granskningen 2026-12-04 (fynd 2): den som startar robotd ska få veta om inställningarna
+    /// föll tillbaka på standardvärden (då bekräftas en ny version av robotd aldrig).
+    #[test]
+    fn en_fil_som_inte_gar_att_tolka_ger_standardvarden_och_ett_besked() {
+        let d = std::env::temp_dir().join(format!("robotd-config-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let fil = d.join("config.json");
+        // Filen finns inte (första starten): standardvärden, och det är inget fel.
+        let (cfg, fel) = RobotConfig::las(&fil);
+        assert_eq!((cfg.bind_addr, fel), (RobotConfig::default().bind_addr, None));
+        // En riktig fil läses, utan besked.
+        std::fs::write(&fil, r#"{"robot_id":"provrobot","bind_addr":"192.168.200.20:9000"}"#).unwrap();
+        let (cfg, fel) = RobotConfig::las(&fil);
+        assert_eq!((cfg.robot_id.as_str(), cfg.bind_addr.as_str(), fel), ("provrobot", "192.168.200.20:9000", None));
+        // En fil som inte går att tolka (avhuggen, eller ett fält av fel sort): standardvärden, med orsaken.
+        for trasig in [r#"{"robot_id":"provrobot","bind_addr":"192.168."#, r#"{"robot_id":"provrobot","watchdog_soft_ms":"snabbt"}"#] {
+            std::fs::write(&fil, trasig).unwrap();
+            let (cfg, fel) = RobotConfig::las(&fil);
+            assert_eq!(cfg.robot_id, RobotConfig::default().robot_id);
+            assert!(fel.is_some_and(|f| !f.is_empty()), "{trasig}");
+        }
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     /// Samma form som scripts/install_pi.sh skriver (via ny_robot.sh).
     #[test]

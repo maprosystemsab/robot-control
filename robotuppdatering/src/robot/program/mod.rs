@@ -16,7 +16,8 @@
 //!
 //! **Bekräfta eller gå tillbaka.** Den nya versionen läser tillståndet vid start och skriver
 //! "klar" först när den varit frisk en stund: huvudloopen går (lägesbilder kommer),
-//! styrporten tar emot anslutningar och styrkortet svarar (om det svarade före bytet).
+//! styrporten tar emot anslutningar, styrkortet svarar (om det svarade före bytet) och
+//! robotd:s egen kontroll går igenom ([`Egenkontroll`]: en riktig anslutning som klient).
 //! Återgången beror inte på den nya versionen: övervakaren är en systemd-klocka som kör den
 //! GAMLA programfilen med `--aterstall-om-obekraftad` ([`aterstall_om_obekraftad`]). Saknas
 //! bekräftelsen när tiden gått ut byter den tillbaka och startar om tjänsten. Det täcker en
@@ -83,6 +84,33 @@ const TEXT_INGEN_PLATTFORM: &str = "Det finns inga färdiga program för den hä
 const TEXT_INGEN_TJANST: &str = "Robotens program körs inte som en tjänst (systemd), så ingenting skulle starta den nya versionen. Kontakta Mapro.";
 const TEXT_KONTROLLERAR: &str = "Den nya versionen har startat. Roboten kontrollerar att den fungerar.";
 
+/// robotd:s egen kontroll av att den nya versionen fungerar, utöver det uppdateraren ser själv
+/// (lägesbilderna, styrkortet, att porten tar emot anslutningar). Bara robotd kan sitt eget
+/// protokoll: kontrollen ska göra en riktig anslutning till den egna styrporten, som en klient
+/// gör, och ge `Err` med orsaken om den inte blir insläppt (en version som lyssnar men nekar
+/// alla klienter är inte frisk). Allt annat som gör att versionen inte får bekräftas hör också
+/// hit. Anropas från uppdateringens tråd, högst var femte sekund medan den nya versionen
+/// väntar på att bekräftas, och får ta några sekunder.
+#[derive(Clone)]
+pub struct Egenkontroll(Arc<dyn Fn() -> Result<(), String> + Send + Sync>);
+
+impl Egenkontroll {
+    pub fn ny(kontroll: impl Fn() -> Result<(), String> + Send + Sync + 'static) -> Egenkontroll {
+        Egenkontroll(Arc::new(kontroll))
+    }
+
+    /// Gör kontrollen nu.
+    pub fn kor(&self) -> Result<(), String> {
+        (self.0)()
+    }
+}
+
+impl std::fmt::Debug for Egenkontroll {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Egenkontroll")
+    }
+}
+
 /// Robotens inställningar för uppdateringen av det egna programmet.
 #[derive(Debug, Clone)]
 pub struct Installning {
@@ -109,6 +137,8 @@ pub struct Installning {
     /// Adressen robotd:s server lyssnar på: den nya versionen ska ta emot anslutningar där
     /// innan den bekräftas. `None` = kontrolleras inte.
     pub styrport: Option<String>,
+    /// robotd:s egen kontroll av att programmet fungerar, se [`Egenkontroll`]. `None` = ingen.
+    pub egenkontroll: Option<Egenkontroll>,
     /// systemd-enheten som robotd kör som. `None` = läses ur `/proc/self/cgroup`.
     pub enhet: Option<String>,
     /// `systemctl` (annat bara i prov).
@@ -131,6 +161,7 @@ impl Installning {
             korande: "/proc/self/exe".into(),
             nyckel: None,
             styrport: None,
+            egenkontroll: None,
             enhet: None,
             systemctl: "systemctl".into(),
             tidsgrans: TIDSGRANS,
@@ -572,6 +603,8 @@ struct Inre {
     frisk_sedan: Option<Instant>,
     /// Senaste provet av styrporten.
     port: Option<(Instant, bool)>,
+    /// robotd:s senaste egna kontroll (när, och orsaken om den inte gick igenom).
+    egen: Option<(Instant, Option<String>)>,
 }
 
 enum Order {
@@ -1079,6 +1112,28 @@ impl Delat {
         svar
     }
 
+    /// Går robotd:s egen kontroll ([`Egenkontroll`]) igenom? Görs högst var femte sekund (den
+    /// ansluter till styrporten som en klient), och orsaken skrivs i loggen när den ändras.
+    fn egenkontrollen_godkand(&self) -> bool {
+        let Some(kontroll) = &self.inst.egenkontroll else { return true };
+        let forra = self.inre.lock().unwrap().egen.clone();
+        if let Some((nar, fel)) = &forra {
+            if nar.elapsed() < Duration::from_secs(5).min(self.inst.frisk_tid / 3) {
+                return fel.is_none();
+            }
+        }
+        let fel = kontroll.kor().err();
+        if fel != forra.and_then(|(_, f)| f) {
+            match &fel {
+                Some(t) => logga(&self.inst.mapp, &format!("{}: den nya versionen bekräftas inte: {t}", self.inst.komponent)),
+                None => logga(&self.inst.mapp, &format!("{}: robotens egen kontroll av den nya versionen går nu igenom.", self.inst.komponent)),
+            }
+        }
+        let godkand = fel.is_none();
+        self.inre.lock().unwrap().egen = Some((Instant::now(), fel));
+        godkand
+    }
+
     /// Körs ofta medan den nya versionen väntar på att bekräftas: har den varit frisk länge
     /// nog skriver den "klar". Har övervakaren redan tagit över gör den ingenting mer.
     fn bevaka(&self) {
@@ -1102,7 +1157,7 @@ impl Delat {
             let kravs = i.byte.as_ref().is_some_and(|b| b.kort_svarade);
             (i.bild_nar.is_some_and(|n| n.elapsed() <= HALSA_FARSK), !kravs || i.bild.kort_svarar)
         };
-        let frisk = huvudloopen && kortet && self.porten_svarar();
+        let frisk = huvudloopen && kortet && self.porten_svarar() && self.egenkontrollen_godkand();
         {
             let mut i = self.inre.lock().unwrap();
             if !frisk {
@@ -1214,7 +1269,7 @@ impl Programuppdaterare {
         }
         let vantar_som_ny = vantande.is_some();
         let delat = Arc::new(Delat {
-            inre: Mutex::new(Inre { sparat: s, byte: vantande, bild: Bild::default(), bild_nar: None, erbjudande: None, klara: 0, frisk_sedan: None, port: None }),
+            inre: Mutex::new(Inre { sparat: s, byte: vantande, bild: Bild::default(), bild_nar: None, erbjudande: None, klara: 0, frisk_sedan: None, port: None, egen: None }),
             inst,
             fil,
             vantar_som_ny: AtomicBool::new(vantar_som_ny),

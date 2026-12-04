@@ -58,7 +58,9 @@ async fn main() {
     // ROBOTD_CONFIG: annan inställningsfil (prov utan hårdvara). Ändringar som robotd själv
     // sparar (VESC-profilen) skrivs fortfarande till den vanliga filen.
     let config_path = std::env::var_os("ROBOTD_CONFIG").map_or_else(|| std::path::PathBuf::from(CONFIG_PATH), Into::into);
-    let cfg = RobotConfig::load_or_default(&config_path);
+    // Går filen inte att tolka kör robotd på standardvärden (det sägs högt i loggen), och
+    // orsaken följer med till uppdateringen av robotd: en ny version som startar så bekräftas inte.
+    let (cfg, config_fel) = RobotConfig::las(&config_path);
     tracing::info!("robotd startar som '{}'", cfg.robot_id);
 
     // Nätverket: robotd LYSSNAR direkt på sin WireGuard-IP (se
@@ -82,7 +84,7 @@ async fn main() {
     // Av samma skäl hålls länken medan en ny version av robotd väntar på att bekräftas (se
     // robotprogram.rs): svarade styrkortet före bytet ska det svara efteråt också, och det
     // ska inte bero på att föraren hunnit ansluta igen.
-    let program = robotprogram::starta(&cfg.program, &cfg.firmware, &cfg.bind_addr);
+    let program = robotprogram::starta(&cfg.program, &cfg.firmware, &cfg.bind_addr, config_fel);
     let (fw_pagar_tx, fw_pagar_rx) = tokio::sync::watch::channel(program.vantar_pa_bekraftelse());
     let lank_onskas = {
         let (tx, rx) = tokio::sync::watch::channel(*fw_pagar_rx.borrow());

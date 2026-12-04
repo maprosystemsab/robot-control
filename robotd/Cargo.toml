@@ -17,6 +17,7 @@ axum-server = { version = "0.7", features = ["tls-rustls-no-provider"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] } # https för telefon/iPad (webb.rs)
 rcgen = "0.12"           # självsignerat certifikat för webb.rs
 futures-util = "0.3"
+tokio-tungstenite = "0.21"   # den nya versionens egen kontroll: en riktig anslutning till styrporten (robotprogram.rs)
 socketcan = "3"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -32,5 +33,3 @@ ssd1306 = "0.10"         # OLED-display — 0.8 krockade med linux-embedded-hal
                          # 0.10 använder embedded-hal 1.0 rakt igenom, matchar.
 embedded-graphics = "0.8"
 
-[dev-dependencies]
-tokio-tungstenite = "0.21"

@@ -179,6 +179,7 @@ exit 0
             korande: d.join("korande"),
             nyckel: None,
             styrport: Some(lyssnare.local_addr().unwrap().to_string()),
+            egenkontroll: None,
             enhet: Some(ENHET.into()),
             systemctl,
             tidsgrans: Duration::from_secs(60),
@@ -524,6 +525,39 @@ fn styrporten_och_styrkortet_ska_svara_innan_den_nya_bekraftas() {
     std::thread::sleep(Duration::from_millis(700));
     assert!(r.status().lage.vantar(), "{:?}", r.status().lage);
     r.kort_svarar.store(true, Ordering::SeqCst);
+    r.tills(|s| matches!(s.lage, ProgramLage::Klar { .. }));
+}
+
+#[test]
+fn robotd_egen_kontroll_ska_ga_igenom_innan_den_nya_bekraftas() {
+    // Porten tar emot anslutningar, huvudloopen går och styrkortet svarar, men robotd:s egen
+    // kontroll (en riktig anslutning som klient) går inte igenom: en version som lyssnar men
+    // nekar alla klienter får inte bekräftas, för då nås roboten inte från appen.
+    let godkand = Arc::new(AtomicBool::new(false));
+    let (g, antal) = (godkand.clone(), Arc::new(std::sync::atomic::AtomicUsize::new(0)));
+    let a = antal.clone();
+    let mut r = Rigg::med("egenkontroll", move |i| {
+        i.egenkontroll = Some(Egenkontroll::ny(move || {
+            a.fetch_add(1, Ordering::SeqCst);
+            if g.load(Ordering::SeqCst) {
+                Ok(())
+            } else {
+                Err("styrporten nekade anslutningen: fel nyckel".into())
+            }
+        }))
+    });
+    assert_eq!(antal.load(Ordering::SeqCst), 0, "kontrollen görs bara medan en ny version väntar");
+    r.byt_in();
+    assert!(r.starta());
+    std::thread::sleep(Duration::from_millis(800));
+    assert!(r.status().lage.vantar(), "utan godkänd egen kontroll bekräftas ingenting: {:?}", r.status().lage);
+    let logg = std::fs::read_to_string(r.inst.mapp.join("program.log")).unwrap();
+    assert_eq!(logg.matches("styrporten nekade anslutningen: fel nyckel").count(), 1, "orsaken ska stå i loggen, en gång: {logg}");
+    // Övervakaren går tillbaka som för vilken ofrisk version som helst ...
+    let gjorda = antal.load(Ordering::SeqCst);
+    assert!((2..=20).contains(&gjorda), "kontrollen görs om, men inte i varje varv: {gjorda}");
+    // ... och blir kontrollen godkänd i tid bekräftas versionen.
+    godkand.store(true, Ordering::SeqCst);
     r.tills(|s| matches!(s.lage, ProgramLage::Klar { .. }));
 }
 
