@@ -303,6 +303,18 @@ impl RobotConfig {
         let s = serde_json::to_string_pretty(self).unwrap();
         std::fs::write(path, s)
     }
+
+    /// Sparar en ny VESC-profil (rollerna från Inställningar) i filen, och låter den gälla direkt
+    /// i det körande programmet. Förut skrevs bara filen: statusradens "VESC x/y" och kravet för
+    /// AKTIVERA räknade med de gamla rollerna tills robotprogrammet startades om.
+    /// Går filen inte att skriva ändras ingenting.
+    pub fn spara_vescprofil(&mut self, profil: relay_protocol::VescProfileMsg, path: &Path) -> std::io::Result<()> {
+        let mut ny = self.clone();
+        ny.vesc_profile.roller = profil.roller.into_iter().map(|(id, roll)| (id, from_msg_role(roll))).collect();
+        ny.save(path)?;
+        *self = ny;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -350,5 +362,30 @@ mod tests {
         assert_eq!(cfg.kravda_vesc(), vec![94, 113, 125]);
         cfg.vesc_profile.roller.clear();
         assert_eq!(cfg.kravda_vesc(), vec![2, 16, 94, 105, 113, 125]);
+    }
+
+    /// RobAnt 3 hos kund 3/12-2026: rollerna sparades i Inställningar men statusraden visade
+    /// "VESC 0/3" tills robotprogrammet startades om. Den sparade profilen ska gälla direkt.
+    #[test]
+    fn sparad_vescprofil_galler_direkt_utan_omstart() {
+        use relay_protocol::{VescProfileMsg, VescRoleMsg};
+        let fil = std::env::temp_dir().join(format!("robotd_vescprofil_{}.json", std::process::id()));
+        let mut cfg = RobotConfig::default();
+        cfg.known_vesc_ids = vec![28, 36, 76];
+        assert_eq!(cfg.kravda_vesc(), vec![28, 36, 76], "utan roller krävs de kända");
+
+        let profil = VescProfileMsg {
+            roller: [(90, VescRoleMsg::DriftVanster), (87, VescRoleMsg::DriftHoger), (42, VescRoleMsg::Styrning)].into_iter().collect(),
+        };
+        cfg.spara_vescprofil(profil, &fil).expect("ska gå att spara");
+        assert_eq!(cfg.kravda_vesc(), vec![42, 87, 90], "nya rollerna ska gälla i det körande programmet");
+        assert_eq!(RobotConfig::load_or_default(&fil).kravda_vesc(), vec![42, 87, 90], "och stå i filen");
+
+        // Går det inte att spara ska det körande programmet inte låtsas om något annat än filen.
+        let omojlig = std::path::Path::new("/finns/inte/robotd.json");
+        let annan = VescProfileMsg { roller: [(1, VescRoleMsg::DriftVanster)].into_iter().collect() };
+        assert!(cfg.spara_vescprofil(annan, omojlig).is_err());
+        assert_eq!(cfg.kravda_vesc(), vec![42, 87, 90], "misslyckad sparning ändrar ingenting");
+        let _ = std::fs::remove_file(&fil);
     }
 }

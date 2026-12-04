@@ -42,7 +42,7 @@ async fn main() {
     // ROBOTD_CONFIG: annan inställningsfil (prov utan hårdvara). Ändringar som robotd själv
     // sparar (VESC-profilen) skrivs fortfarande till den vanliga filen.
     let config_path = std::env::var_os("ROBOTD_CONFIG").map_or_else(|| std::path::PathBuf::from(CONFIG_PATH), Into::into);
-    let cfg = RobotConfig::load_or_default(&config_path);
+    let mut cfg = RobotConfig::load_or_default(&config_path);
     tracing::info!("robotd startar som '{}'", cfg.robot_id);
 
     // Nätverket: robotd LYSSNAR direkt på sin WireGuard-IP (se
@@ -560,14 +560,10 @@ async fn main() {
                         });
                     }
                     RobotRequest::SaveVescProfile { profile, respond_to } => {
-                        let mut new_cfg = cfg.clone();
-                        new_cfg.vesc_profile.roller = profile.roller.into_iter()
-                            .map(|(id, role)| (id, config::from_msg_role(role)))
-                            .collect();
-                        if let Err(e) = new_cfg.save(Path::new(CONFIG_PATH)) {
+                        if let Err(e) = cfg.spara_vescprofil(profile, Path::new(CONFIG_PATH)) {
                             tracing::error!("Kunde inte spara VESC-profil: {e}");
                         } else {
-                            tracing::info!("VESC-profil sparad ({} roller).", new_cfg.vesc_profile.roller.len());
+                            tracing::info!("VESC-profil sparad ({} roller).", cfg.vesc_profile.roller.len());
                         }
                         let _ = respond_to.send(RobotMessage::VescProfileSaved).await;
                     }
