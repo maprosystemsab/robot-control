@@ -24,6 +24,10 @@
 //! ny version som kraschar direkt, som hänger utan att krascha, och en omstart av roboten
 //! under väntan (klockan är påslagen och börjar om).
 //!
+//! Kommer övervakaren ändå aldrig (klockan gick inte, eller den sparade programfilen finns inte
+//! kvar) står den nya versionen inte kvar och väntar för alltid: en stund efter tidsgränsen
+//! går den själv tillbaka, eller säger att det inte går ([`Delat::avgor_sjalv`]).
+//!
 //! **Vem som avgör.** Bekräftelsen och återgången får aldrig båda vinna. Medan utfallet är
 //! öppet finns filen `program-<paket>.vantar` ("biljetten"). Den som vill avgöra byter namn
 //! på den (`rename`, som bara en kan lyckas med): till `.bekraftas` eller `.aterstalls`.
@@ -75,6 +79,9 @@ pub const FRISK_TID: Duration = Duration::from_secs(20);
 /// Så länge får hämtningen av programfilen ta, alla källor tillsammans. Filen är några tiotal
 /// megabyte; över en dålig mobillänk kan det ta flera minuter, men inte hur länge som helst.
 const HAMTNING_LANGST: Duration = Duration::from_secs(if cfg!(test) { 6 } else { 20 * 60 });
+/// Så länge efter övervakarens tidsgräns väntar den nya versionen innan den själv avgör
+/// utfallet (se [`Delat::avgor_sjalv`]): övervakaren ska alltid hinna först när den fungerar.
+const VANTAN_MARGINAL: Duration = Duration::from_millis(if cfg!(test) { 300 } else { 60_000 });
 /// Så ofta ses de fasta hindren över (för statusen).
 const FORUTSATTNINGAR_GALLER: Duration = Duration::from_secs(3);
 /// Så länge gäller ett prov av att det går att skriva bredvid programmet och i
@@ -354,6 +361,13 @@ fn bredvid(fil: &Path, andelse: &str) -> PathBuf {
     PathBuf::from(format!("{}.{andelse}", fil.display()))
 }
 
+/// Där den förra sparade programfilen (`<program>.gammal` från uppdateringen före) ligger
+/// medan en ny uppdatering förbereds: `<program>.gammal.forra`. Blir uppdateringen inte av
+/// läggs den tillbaka som `.gammal`; bekräftas den nya versionen tas den bort.
+fn aldre_kopia(gammal: &Path) -> PathBuf {
+    bredvid(gammal, "forra")
+}
+
 fn pagarfil(rot: &Path, pa: bool) {
     let fil = rot.join(PAGARFIL);
     if pa {
@@ -504,6 +518,8 @@ fn slutfor_bekraftelse(fil: &Path, byte: &Byte) {
     logga(&byte.mapp, &format!("{}: version {} är bekräftad (förut {}).", byte.komponent, byte.version, byte.fran));
     spara_om_det_gar(fil, &s);
     pagarfil(&byte.rot, false);
+    // Den sparade förra versionen är nu den som byttes ut; kopian från uppdateringen före behövs inte mer.
+    let _ = std::fs::remove_file(aldre_kopia(&byte.gammal));
     let _ = std::fs::remove_file(&b.bekraftas);
     synka_mapp(&byte.mapp);
 }
@@ -660,6 +676,8 @@ struct Delat {
     slut: AtomicBool,
     forutsattningar: Mutex<Option<(Instant, Vec<String>)>>,
     skrivprov: Mutex<Option<(Instant, Vec<String>)>>,
+    /// När programmet startade (den nya versionen väntar sedan dess på att bekräftas).
+    startad: Instant,
     /// Är tjänsten (`inst.enhet`) verkligen robotens egen? `None` = inte kontrollerat än,
     /// `Some(Err)` = nej, med orsaken. Se [`Delat::kontrollera_tjansten`].
     tjanst: Mutex<Option<Result<(), String>>>,
@@ -1103,11 +1121,24 @@ impl Delat {
         let (ny, gammal) = (bredvid(&mal, "ny"), bredvid(&mal, "gammal"));
         let b = Biljett::vid(&self.fil);
         let overvakare = Overvakare { systemctl: inst.systemctl.clone(), rot: inst.rot.clone(), komponent: inst.komponent.clone(), logg: inst.mapp.join("program.log") };
+        let forra = aldre_kopia(&gammal);
         let angra = |d: &Delat, text: String| -> String {
-            overvakare.avrusta();
+            let borta = overvakare.avrusta();
             // Inga uppgifter om ett byte som inte blev av.
-            for f in [&b.vantar, &ny, &gammal, &bytesfil(&d.fil)] {
+            for f in [&b.vantar, &ny, &bytesfil(&d.fil)] {
                 let _ = std::fs::remove_file(f);
+            }
+            // Den sparade förra versionen ska vara den som låg där före försöket (för den som
+            // måste gå tillbaka för hand), inte en kopia av programmet som kör. Bara när
+            // övervakaren bevisligen är borta: den kör filen med det namnet.
+            if borta {
+                let _ = std::fs::remove_file(&gammal);
+                if forra.exists() {
+                    let _ = std::fs::rename(&forra, &gammal);
+                }
+            }
+            if let Some(mapp) = gammal.parent() {
+                synka_mapp(mapp);
             }
             let _ = std::fs::remove_dir_all(&hamtat);
             synka_mapp(&d.inst.mapp);
@@ -1120,8 +1151,11 @@ impl Delat {
             std::fs::File::open(&ny).and_then(|f| f.sync_all()).map_err(|e| format!("Den nya versionen gick inte att spara ({e})."))?;
             beskrivning::kontrollera_fil(&ny, e.storlek, &e.sha256).map_err(|f| felfras(&f))?;
             // Den gamla: en hård länk, så att samma fil finns kvar under ett annat namn när
-            // den nya byts in. (På ett filsystem utan länkar: en kopia.)
-            let _ = std::fs::remove_file(&gammal);
+            // den nya byts in. (På ett filsystem utan länkar: en kopia.) En sparad version från
+            // uppdateringen före ställs undan, och läggs tillbaka om det här försöket ångras.
+            if gammal.exists() {
+                std::fs::rename(&gammal, &forra).map_err(|e| format!("Den äldre sparade versionen gick inte att ställa undan ({e})."))?;
+            }
             if std::fs::hard_link(&mal, &gammal).is_err() {
                 std::fs::copy(&mal, &gammal).map_err(|e| format!("Den förra versionen gick inte att spara ({e})."))?;
                 std::fs::File::open(&gammal).and_then(|f| f.sync_all()).map_err(|e| format!("Den förra versionen gick inte att spara ({e})."))?;
@@ -1239,6 +1273,40 @@ impl Delat {
         godkand
     }
 
+    /// Den nya versionen har väntat längre än övervakarens tidsgräns utan att bli frisk, och
+    /// övervakaren har ändå inte avgjort något: klockan gick inte, eller så finns programfilen
+    /// den ska köra inte kvar (då gör systemd ingenting alls). I stället för att stå kvar i
+    /// "väntar" med körningen spärrad för alltid avgör den nya versionen själv, åt samma håll
+    /// som övervakaren hade gjort: den förra versionen läggs tillbaka och programmet avslutas.
+    /// Går den inte att lägga tillbaka sägs det i läget, och den nya versionen blir kvar.
+    fn avgor_sjalv(&self) {
+        let b = Biljett::vid(&self.fil);
+        let Some(byte) = self.inre.lock().unwrap().byte.clone() else { return };
+        // Bara en kan lyckas: en övervakare som ändå kommer byter namn på samma fil.
+        if std::fs::rename(&b.vantar, &b.aterstalls).is_err() {
+            return;
+        }
+        synka_mapp(&self.inst.mapp);
+        logga(
+            &self.inst.mapp,
+            &format!(
+                "{}: ÖVERVAKAREN HAR INTE AVGJORT NÅGOT fast tidsgränsen ({}) har gått och version {} inte är bekräftad. Den nya versionen går själv tillbaka till den förra.",
+                self.inst.komponent,
+                tidstext(byte.tidsgrans_s),
+                byte.version
+            ),
+        );
+        slutfor_atergang(&self.fil, &byte);
+        byte.overvakare().avrusta();
+        // Ligger den förra versionen på plats ska det här programmet inte köra vidare.
+        let tillbaka = sha256_hex(&byte.mal).as_deref() == Some(byte.gammal_sha256.as_str());
+        self.inre.lock().unwrap().sparat = ladda(&self.fil);
+        self.vantar_som_ny.store(false, Ordering::SeqCst);
+        if tillbaka {
+            self.avsluta.store(true, Ordering::SeqCst);
+        }
+    }
+
     /// Körs ofta medan den nya versionen väntar på att bekräftas: har den varit frisk länge
     /// nog skriver den "klar". Har övervakaren redan tagit över gör den ingenting mer.
     fn bevaka(&self) {
@@ -1256,6 +1324,13 @@ impl Delat {
         // Lägesbytet (robotar med båda lägena) ska vara spärrat under väntan; /run töms vid omstart.
         if !self.inst.rot.join(PAGARFIL).exists() {
             pagarfil(&self.inst.rot, true);
+        }
+        // Övervakaren skulle ha avgjort det här vid det laget (klockan räknas om från början
+        // när roboten startas om, och det gör den här tiden också).
+        let tidsgrans = self.inre.lock().unwrap().byte.as_ref().map(|b| Duration::from_secs(b.tidsgrans_s));
+        if tidsgrans.is_some_and(|t| self.startad.elapsed() > t + VANTAN_MARGINAL) {
+            self.avgor_sjalv();
+            return;
         }
         let (huvudloopen, kortet) = {
             let i = self.inre.lock().unwrap();
@@ -1339,6 +1414,17 @@ impl Programuppdaterare {
                 avsluta = jag_ar_ny;
             }
             Some(byte) if b.vantar.exists() && jag_ar_ny => {
+                if sha256_hex(&byte.gammal).as_deref() != Some(byte.gammal_sha256.as_str()) {
+                    logga(
+                        &inst.mapp,
+                        &format!(
+                            "{}: DEN SPARADE FÖRRA VERSIONEN ({}) FINNS INTE KVAR eller är skadad. Övervakaren kan inte gå tillbaka: bekräftas inte den nya versionen ({}) blir den kvar, och det sägs i läget.",
+                            inst.komponent,
+                            byte.gammal.display(),
+                            byte.version
+                        ),
+                    );
+                }
                 s.lage = ProgramLage::Vantar { version: byte.version.clone(), fran: byte.fran.clone(), text: TEXT_KONTROLLERAR.into() };
                 spara_om_det_gar(&fil, &s);
                 pagarfil(&inst.rot, true);
@@ -1352,6 +1438,13 @@ impl Programuppdaterare {
                         // Programmet slutade under hämtningen eller kontrollen, före bytet.
                         if let Some(mal) = &inst.malfil {
                             let _ = std::fs::remove_file(bredvid(mal, "ny"));
+                            // Avbrott mitt i förberedelsen: den sparade förra versionen var
+                            // undanställd. Lägg tillbaka den (övervakaren var inte startad än).
+                            let gammal = bredvid(mal, "gammal");
+                            let o = Overvakare { systemctl: inst.systemctl.clone(), rot: inst.rot.clone(), komponent: inst.komponent.clone(), logg: inst.mapp.join("program.log") };
+                            if aldre_kopia(&gammal).exists() && o.avrusta() {
+                                let _ = std::fs::rename(aldre_kopia(&gammal), &gammal);
+                            }
                         }
                         let _ = std::fs::remove_dir_all(inst.mapp.join("program-hamtat").join(&inst.komponent));
                         pagarfil(&inst.rot, false);
@@ -1382,6 +1475,7 @@ impl Programuppdaterare {
             slut: AtomicBool::new(false),
             forutsattningar: Mutex::new(None),
             skrivprov: Mutex::new(None),
+            startad: Instant::now(),
             tjanst: Mutex::new(None),
         });
         let (tx, rx) = mpsc::channel();

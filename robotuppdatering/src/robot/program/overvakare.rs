@@ -206,19 +206,22 @@ impl Overvakare {
         Ok(())
     }
 
-    /// Stoppar klockan och tar bort enheterna. Gör ingenting om de inte finns.
-    pub fn avrusta(&self) {
+    /// Stoppar klockan och tar bort enheterna. Gör ingenting om de inte finns. Ger `true` när
+    /// övervakaren bevisligen är borta: klockan stoppad (eller fanns aldrig) och enheterna
+    /// borttagna, så att ingenting längre kan köra den sparade programfilen.
+    pub fn avrusta(&self) -> bool {
         let filer = self.filer();
         if !filer.iter().any(|f| f.exists()) {
-            return;
+            return true;
         }
         // Bara klockan stoppas: tjänsten kan vara den som kör just nu (återgången).
-        let _ = self.systemctl(&["disable", "--now", &self.timer()]);
+        let stoppad = self.systemctl(&["disable", "--now", &self.timer()]).is_ok();
         for f in &filer {
             let _ = std::fs::remove_file(f);
         }
         synka_mapp(&self.enhetsmapp());
         let _ = self.systemctl(&["daemon-reload"]);
+        stoppad && !filer.iter().any(|f| f.exists())
     }
 
     /// Startar om robotens tjänst efter en återgång. Ett program som hänger lyder inte en

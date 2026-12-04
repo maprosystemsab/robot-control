@@ -768,6 +768,83 @@ fn utan_den_sparade_gamla_versionen_sags_det_rakt_ut() {
 }
 
 #[test]
+fn utan_fungerande_overvakare_vantar_den_nya_versionen_inte_for_alltid() {
+    // Klockan löser aldrig ut (eller så finns programfilen den ska köra inte kvar: då gör
+    // systemd ingenting alls). En ny version som inte blir frisk ska inte stå kvar i "väntar"
+    // med körningen spärrad för alltid: när övervakaren borde ha avgjort det avgör den själv,
+    // åt samma håll.
+    let mut r = Rigg::med("vantar-inte-for-alltid", |i| i.tidsgrans = Duration::from_secs(1));
+    r.byt_in();
+    r.frisk.store(false, Ordering::SeqCst);
+    assert!(r.starta());
+    assert!(r.status().lage.vantar() && r.u().sparrar_korning());
+    // (Provet låter aldrig övervakarens tid gå ut.)
+    r.tills(|_| r.u().dags_att_avsluta());
+    assert_eq!(r.pa_plats(), GAMMAL, "den förra versionen ska ligga på plats igen");
+    assert!(r.biljetter().is_empty() && !r.enhetsfil(TIMER).exists() && r.klocka().is_none() && !r.inst.rot.join(crate::robot::PAGARFIL).exists());
+    r.frisk.store(true, Ordering::SeqCst);
+    assert!(r.starta());
+    let s = r.status();
+    assert!(matches!(&s.lage, ProgramLage::GickTillbaka { version, fran, .. } if version == NY && fran == GAMMAL), "{:?}", s.lage);
+    assert!(!r.u().sparrar_korning() && !r.u().dags_att_avsluta());
+
+    // Den sparade förra versionen finns inte kvar: det finns ingenting att gå tillbaka till.
+    // Det sägs rakt ut, och roboten står inte kvar spärrad.
+    let mut r = Rigg::med("vantar-inte-utan-gammal", |i| i.tidsgrans = Duration::from_secs(1));
+    r.byt_in();
+    std::fs::remove_file(r.gammal()).unwrap();
+    r.frisk.store(false, Ordering::SeqCst);
+    assert!(r.starta());
+    assert!(r.status().lage.vantar() && r.u().sparrar_korning());
+    r.tills(|s| !s.lage.vantar());
+    let text = misslyckad(&r.status().lage);
+    assert!(text.contains("gick inte att lägga tillbaka") && text.contains("Mapro"), "{text}");
+    assert!(!r.u().sparrar_korning() && !r.u().vantar_pa_bekraftelse() && !r.u().dags_att_avsluta());
+    assert_eq!(r.pa_plats(), NY);
+    assert!(r.biljetter().is_empty() && !r.enhetsfil(TIMER).exists());
+    let logg = std::fs::read_to_string(r.inst.mapp.join("program.log")).unwrap();
+    assert!(logg.contains("FINNS INTE KVAR"), "att övervakaren inte kan gå tillbaka ska stå i loggen från början: {logg}");
+}
+
+#[test]
+fn en_uppdatering_som_inte_blir_av_forstor_inte_den_sparade_forra_versionen() {
+    // Efter en bekräftad uppdatering ligger den förra versionen kvar som <program>.gammal, för
+    // den som måste gå tillbaka för hand. Ett senare försök som ångras före bytet ska inte ta
+    // bort den.
+    const NASTA: &str = "0.1.0+202612050000";
+    let mut r = Rigg::ny("gammal-kvar");
+    let forra = PathBuf::from(format!("{}.forra", r.gammal().display()));
+    r.byt_in();
+    assert!(r.starta());
+    r.tills(|s| matches!(s.lage, ProgramLage::Klar { .. }));
+    assert_eq!(std::fs::read(r.gammal()).unwrap(), program(GAMMAL));
+    assert!(!forra.exists());
+    // Nästa version, men övervakaren går inte att starta: allt ångras.
+    r.publicera(11, NASTA, &program(NASTA));
+    std::fs::write(r.d.join("fel_enable"), b"").unwrap();
+    let forsok = |r: &Rigg| {
+        assert!(matches!(r.sok(), ProgramLage::NyFinns { .. }));
+        let fore = r.u().klara_order();
+        r.tills(|_| r.u().delat.bild().is_some());
+        r.u().uppdatera(NASTA).unwrap();
+        r.vanta(fore)
+    };
+    assert!(misslyckad(&forsok(&r)).contains("övervakningen"));
+    assert_eq!(r.pa_plats(), NY);
+    assert!(std::fs::read(r.gammal()).ok() == Some(program(GAMMAL)), "den sparade förra versionen ska ligga kvar efter ett försök som inte blev av");
+    assert!(!forra.exists());
+    // Ett byte som blir av: den sparade är då versionen som byttes ut, och ingenting annat ligger kvar.
+    std::fs::remove_file(r.d.join("fel_enable")).unwrap();
+    assert!(forsok(&r).vantar());
+    assert_eq!(std::fs::read(r.gammal()).unwrap(), program(NY));
+    assert!(r.starta());
+    r.tills(|s| matches!(s.lage, ProgramLage::Klar { .. }));
+    assert_eq!(std::fs::read(r.gammal()).unwrap(), program(NY));
+    assert!(!forra.exists(), "den äldre kopian städas när den nya versionen är bekräftad");
+    assert_eq!(std::fs::read_dir(r.mal().parent().unwrap()).unwrap().count(), 2, "bara programmet och den sparade förra versionen");
+}
+
+#[test]
 fn en_stoppad_tjanst_startas_inte_av_overvakaren() {
     // På en robot med båda lägena kan tjänsten vara stoppad med flit (lägesbytet efter en
     // omstart av roboten). Programmet byts tillbaka, men tjänsten startas inte.
