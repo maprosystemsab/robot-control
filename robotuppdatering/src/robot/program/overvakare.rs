@@ -4,7 +4,8 @@
 //!
 //! - `robotprogram-aterstall-<paket>.timer`: löser ut en gång, tidsgränsen efter att den
 //!   startats. Den är påslagen (`enable`), så efter en omstart av hela roboten startar
-//!   systemd den igen och tiden räknas om från början.
+//!   systemd den igen och tiden räknas om från början. Den dras alltid upp med `restart`,
+//!   och bytet görs bara om systemd sedan säger att den går (se [`Overvakare::rusta`]).
 //! - `robotprogram-aterstall-<paket>.service`: kör den GAMLA programfilen (den som sparats
 //!   bredvid programmet) med `--aterstall-om-obekraftad <tillståndsfil>`.
 //!
@@ -105,6 +106,35 @@ impl Overvakare {
         Command::new(&self.systemctl).args(["is-active", enhet]).stdin(Stdio::null()).stderr(Stdio::null()).output().map(|u| String::from_utf8_lossy(&u.stdout).trim().to_string()).unwrap_or_default()
     }
 
+    /// Det `systemctl show -p … ENHET` svarar, som par av namn och värde. En egenskap som
+    /// systemd inte känner till saknas i svaret.
+    pub(super) fn visa(&self, enhet: &str, egenskaper: &[&str]) -> Vec<(String, String)> {
+        let mut kommando = Command::new(&self.systemctl);
+        kommando.arg("show");
+        for e in egenskaper {
+            kommando.args(["-p", e]);
+        }
+        let svar = kommando.arg(enhet).stdin(Stdio::null()).stderr(Stdio::null()).output().map(|u| String::from_utf8_lossy(&u.stdout).to_string()).unwrap_or_default();
+        svar.lines().filter_map(|rad| rad.split_once('=')).map(|(namn, varde)| (namn.trim().to_string(), varde.trim().to_string())).collect()
+    }
+
+    /// Går klockan verkligen, med en utlösning framför sig? systemd säger det med läget
+    /// `waiting` och en tid för nästa utlösning. En klocka som löst ut (`elapsed`, nästa
+    /// utlösning 0) eller inte är laddad (`dead`, `infinity`) vaktar ingenting. Säger systemd
+    /// ingenting alls om egenskaperna godtas klockan: då har `restart` och `is-active` redan
+    /// svarat rätt, och en äldre systemd ska inte hindra uppdateringen.
+    fn klockan_gar(&self) -> Result<(), String> {
+        let svar = self.visa(&self.timer(), &["SubState", "NextElapseUSecMonotonic"]);
+        let varde = |namn: &str| svar.iter().find(|(n, _)| n == namn).map(|(_, v)| v.as_str());
+        if let Some(lage) = varde("SubState").filter(|l| *l != "waiting") {
+            return Err(format!("klockan {} går inte (systemd säger \"{lage}\")", self.timer()));
+        }
+        if let Some(nasta) = varde("NextElapseUSecMonotonic").filter(|n| matches!(*n, "" | "0" | "infinity")) {
+            return Err(format!("klockan {} har ingen nästa utlösning (systemd säger \"{nasta}\")", self.timer()));
+        }
+        Ok(())
+    }
+
     /// Startar klockan: om `tidsgrans` kör systemd `gammal --aterstall-om-obekraftad
     /// tillstandsfil`. `Err` = övervakaren är inte igång, och då får ingenting bytas.
     pub fn rusta(&self, gammal: &Path, tillstandsfil: &Path, tidsgrans: Duration) -> Result<(), String> {
@@ -136,11 +166,18 @@ impl Overvakare {
         )?;
         synka_mapp(&mapp);
         self.systemctl(&["daemon-reload"])?;
-        self.systemctl(&["enable", "--now", &self.timer()])?;
+        // Påslagen, så att den startar igen efter en omstart av roboten. Och `restart`, inte
+        // `start` (eller `enable --now`): en klocka som redan är igång i systemd, också en som
+        // löst ut (kvar sedan en tidigare uppdatering, om den inte gick att stänga av då),
+        // rörs inte av `start` (RemainAfterElapse), och `is-active` svarar ändå "active".
+        // `restart` drar alltid upp den på nytt, med tiden räknad från nu.
+        self.systemctl(&["enable", &self.timer()])?;
+        self.systemctl(&["restart", &self.timer()])?;
         let lage = self.lage(&self.timer());
         if lage != "active" {
             return Err(format!("klockan {} startade inte (systemd säger \"{lage}\")", self.timer()));
         }
+        self.klockan_gar()?;
         // Länken som `enable` lade i timers.target.wants ska också överleva ett strömavbrott.
         synka_mapp(&mapp.join("timers.target.wants"));
         synka_mapp(&mapp);

@@ -120,15 +120,47 @@ impl Rigg {
         std::fs::create_dir_all(d.join("bin")).unwrap();
         let mal = d.join("bin/robotd");
         skriv_program(&mal, &program(GAMMAL));
-        // Låtsas-systemctl: skriver upp anropen. `is-active` svarar med innehållet i filen
-        // "aktiv" (annars "active"), och `enable` misslyckas om filen "fel_enable" finns.
+        // Låtsas-systemctl: skriver upp anropen och håller reda på klockan som systemd gör.
+        // Filen "klocka" finns medan klockan är igång: "waiting" = den går, "elapsed" = den har
+        // löst ut men är fortfarande igång. Som i systemd gör `start` och `enable --now`
+        // ingenting med en klocka som redan är igång (inte heller en utlöpt); bara `restart`
+        // drar upp den på nytt. `is-active` för tjänsten svarar med innehållet i filen "aktiv"
+        // (annars "active"). `enable` misslyckas om filen "fel_enable" finns, och med
+        // "fel_klocka" börjar klockan aldrig gå.
         let systemctl = d.join("systemctl");
         std::fs::write(
             &systemctl,
-            format!(
-                "#!/bin/sh\nD='{}'\necho \"$*\" >> \"$D/systemctl.log\"\ncase \"$1\" in\n is-active) if [ -e \"$D/aktiv\" ]; then cat \"$D/aktiv\"; else echo active; fi ;;\n enable) [ -e \"$D/fel_enable\" ] && {{ echo 'Failed to enable unit' >&2; exit 1; }} ;;\nesac\nexit 0\n",
-                d.display()
-            ),
+            r#"#!/bin/sh
+D='MAPPEN'
+echo "$*" >> "$D/systemctl.log"
+case "$1" in
+ is-active)
+  case "$2" in
+   *.timer) if [ -e "$D/klocka" ]; then echo active; else echo inactive; fi ;;
+   *) if [ -e "$D/aktiv" ]; then cat "$D/aktiv"; else echo active; fi ;;
+  esac ;;
+ enable)
+  [ -e "$D/fel_enable" ] && { echo 'Failed to enable unit' >&2; exit 1; }
+  if [ "$2" = "--now" ] && [ ! -e "$D/klocka" ]; then echo waiting > "$D/klocka"; fi ;;
+ start) [ -e "$D/klocka" ] || echo waiting > "$D/klocka" ;;
+ restart)
+  case "$*" in *.timer) if [ -e "$D/fel_klocka" ]; then echo elapsed > "$D/klocka"; else echo waiting > "$D/klocka"; fi ;; esac ;;
+ stop) case "$*" in *.timer) rm -f "$D/klocka" ;; esac ;;
+ disable) rm -f "$D/klocka" ;;
+ show)
+  case "$*" in *.timer)
+   if [ -e "$D/klocka" ]; then s=$(cat "$D/klocka"); else s=dead; fi
+   echo "SubState=$s"
+   case "$s" in
+    waiting) echo 'NextElapseUSecMonotonic=5min 3.2s' ;;
+    elapsed) echo 'NextElapseUSecMonotonic=0' ;;
+    *) echo 'NextElapseUSecMonotonic=infinity' ;;
+   esac ;;
+  esac ;;
+esac
+exit 0
+"#
+            .replace("MAPPEN", &d.display().to_string()),
         )
         .unwrap();
         std::fs::set_permissions(&systemctl, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
@@ -282,6 +314,11 @@ impl Rigg {
         std::fs::read_to_string(self.d.join("systemctl.log")).unwrap_or_default().lines().map(str::to_string).collect()
     }
 
+    /// Klockans läge i låtsas-systemd: `None` = inte igång, annars "waiting" eller "elapsed".
+    fn klocka(&self) -> Option<String> {
+        std::fs::read_to_string(self.d.join("klocka")).ok().map(|t| t.trim().to_string())
+    }
+
     fn enhetsfil(&self, namn: &str) -> PathBuf {
         self.inst.rot.join("etc/systemd/system").join(namn)
     }
@@ -328,6 +365,7 @@ fn orort(r: &Rigg) {
     assert_eq!(r.pa_plats(), GAMMAL, "programmet på plats ska vara det gamla");
     assert!(r.biljetter().is_empty(), "{:?}", r.biljetter());
     assert!(!r.enhetsfil(TIMER).exists(), "övervakaren ska inte finnas kvar");
+    assert_eq!(r.klocka(), None, "klockan ska inte gå");
     assert!(!r.inst.rot.join(crate::robot::PAGARFIL).exists());
     assert!(!r.u().dags_att_avsluta());
 }
@@ -352,7 +390,8 @@ fn hela_varvet_ny_version_bekraftas() {
     let timer = std::fs::read_to_string(r.enhetsfil(TIMER)).unwrap();
     assert!(timer.contains("OnActiveSec=60") && timer.contains("WantedBy=timers.target"), "{timer}");
     let anrop = r.systemctl();
-    assert_eq!(anrop, vec!["daemon-reload".to_string(), format!("enable --now {TIMER}"), format!("is-active {TIMER}")]);
+    assert_eq!(anrop, vec!["daemon-reload".to_string(), format!("enable {TIMER}"), format!("restart {TIMER}"), format!("is-active {TIMER}"), format!("show -p SubState -p NextElapseUSecMonotonic {TIMER}")]);
+    assert_eq!(r.klocka().as_deref(), Some("waiting"));
     assert!(matches!(ladda(&r.tillstandsfil()).lage, ProgramLage::Vantar { .. }));
 
     // Programmet avslutas och systemd startar det nya. Det bekräftar när det varit friskt en stund.
@@ -670,9 +709,10 @@ fn en_stoppad_tjanst_startas_inte_av_overvakaren() {
     r.byt_in();
     r.dod();
     std::fs::write(r.d.join("aktiv"), "inactive\n").unwrap();
+    let fore = r.systemctl().len();
     r.tiden_gar_ut();
     assert_eq!(r.pa_plats(), GAMMAL);
-    assert!(!r.systemctl().iter().any(|a| a.starts_with("restart") || a.starts_with("kill")), "{:?}", r.systemctl());
+    assert!(!r.systemctl()[fore..].iter().any(|a| a.starts_with("restart") || a.starts_with("kill")), "{:?}", r.systemctl());
 }
 
 #[test]
@@ -800,6 +840,29 @@ fn olasliga_uppgifter_om_bytet_sags_hogt_och_ingenting_vantar_for_alltid() {
         // (Övervakaren vet utan uppgifterna inte var provets rot ligger: på en robot är den "/".)
         assert!(overvakaren_forst || !r.inst.rot.join(crate::robot::PAGARFIL).exists());
     }
+}
+
+#[test]
+fn klockan_dras_upp_pa_nytt_om_den_redan_ar_igang() {
+    // Klockan från en tidigare uppdatering är fortfarande igång i systemd fast den löst ut (den
+    // gick inte att stänga av då). Att bara starta den igen gör ingenting, och systemd svarar
+    // ändå "active": bytet får inte göras med en klocka som aldrig löser ut.
+    let r = Rigg::ny("klocka-igang");
+    std::fs::write(r.d.join("klocka"), "elapsed\n").unwrap();
+    r.byt_in();
+    assert_eq!(r.klocka().as_deref(), Some("waiting"), "klockan ska gå när bytet görs: {:?}", r.systemctl());
+}
+
+#[test]
+fn utan_klocka_som_gar_byts_ingenting() {
+    // systemd tar emot klockan och säger att den är igång, men den går inte (ingen nästa
+    // utlösning): då finns ingen som går tillbaka, och ingenting får bytas.
+    let r = Rigg::ny("klocka-gar-inte");
+    std::fs::write(r.d.join("fel_klocka"), b"").unwrap();
+    let text = misslyckad(&r.uppdatera());
+    assert!(text.contains("övervakningen") && text.contains("Ingenting har ändrats"), "{text}");
+    orort(&r);
+    assert!(!r.gammal().exists() && !r.bytesfil().exists());
 }
 
 #[test]
