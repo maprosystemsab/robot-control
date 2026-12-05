@@ -242,6 +242,19 @@ pub fn show(ui: &mut egui::Ui, s: Option<&StatusUpdate>, ping_ms: Option<u32>, v
     }
 }
 
+/// Text när en annan dator styr roboten och bara STOPP går fram härifrån (A6), annars `None`.
+pub fn stoppkanal_text(s: &StatusUpdate) -> Option<&'static str> {
+    s.stoppkanal.then_some("En annan dator styr roboten. Härifrån går bara STOPP fram.")
+}
+
+/// Stor röd STOPP-knapp (stoppkanalen). `true` = tryckt.
+pub fn stoppknapp(ui: &mut egui::Ui) -> bool {
+    ui.add(egui::Button::new(RichText::new("⛔ STOPP").color(Color32::WHITE).size(26.0).strong())
+        .fill(Color32::from_rgb(200, 0, 0))
+        .min_size(egui::vec2(220.0, 56.0)))
+        .clicked()
+}
+
 /// Text att visa för nödstoppets läge (från robotd), eller `None` när allt är OK
 /// eller nödstopp inte finns på roboten.
 pub fn estop_text(state: Option<&str>) -> Option<&'static str> {
@@ -256,6 +269,15 @@ pub fn estop_text(state: Option<&str>) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A6: en annan dator styr; texten säger att bara STOPP går fram härifrån.
+    #[test]
+    fn stoppkanalen_har_en_text() {
+        let mut s = StatusUpdate::default();
+        assert!(stoppkanal_text(&s).is_none());
+        s.stoppkanal = true;
+        assert!(stoppkanal_text(&s).is_some_and(|t| t.contains("STOPP")));
+    }
 
     /// A1 (2026-12-05): spärren släpps inte längre av sig själv, föraren kvitterar med AKTIVERA av.
     #[test]

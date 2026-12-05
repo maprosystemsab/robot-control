@@ -594,6 +594,13 @@ impl App {
                                     &self.video.status_line(),
                                     blink,
                                 );
+                                // En annan dator styr (A6): bara STOPP går fram härifrån.
+                                if let Some(text) = self.net.fresh_status().and_then(hud::stoppkanal_text) {
+                                    ui.label(egui::RichText::new(text).color(egui::Color32::WHITE).size(16.0).strong());
+                                    if hud::stoppknapp(ui) {
+                                        self.net.stopp();
+                                    }
+                                }
                             });
                     });
 
@@ -923,6 +930,9 @@ impl App {
         let Some(status) = self.net.fresh_status() else {
             return Some("Väntar på status från roboten…".to_string());
         };
+        if let Some(text) = hud::stoppkanal_text(status) {
+            return Some(text.to_string());
+        }
         if let Some(text) = hud::estop_text(status.estop.as_deref()) {
             return Some(text.to_string());
         }

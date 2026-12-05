@@ -236,6 +236,13 @@ impl NetLink {
     }
 
     /// Knappen Autocentrering (firmware 30.18): på/av, sparas i styrkortet.
+    /// STOPP när en annan dator styr (A6).
+    pub fn stopp(&self) {
+        if let Some(tx) = &self.request_tx {
+            let _ = tx.try_send(ClientMessage::Stopp);
+        }
+    }
+
     pub fn set_autocenter(&self, on: bool) {
         if let Some(tx) = &self.request_tx {
             let _ = tx.try_send(ClientMessage::SetAutocenter { on });

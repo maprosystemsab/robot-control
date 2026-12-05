@@ -626,6 +626,17 @@ async fn main() {
                             });
                         }
                     }
+                    RobotRequest::Stopp => {
+                        // Stoppkanalen (A6): en annan dator styr genom Car_Client, och därifrån
+                        // stoppar Car_Client allt på 76 tills föraren där återställer.
+                        tracing::warn!("STOPP från klienten (stoppkanalen): skickar 76 till Car_Client.");
+                        target_throttle = 0.0;
+                        target_steering = 0.0;
+                        target_pivot = false;
+                        if let Some(l) = &link {
+                            let _ = l.config.try_send(car_client_link::ConfigRequest::Stopp);
+                        }
+                    }
                     RobotRequest::SetAutocenter { on } => {
                         tracing::info!("Föraren slår {} autocentreringen.", if on { "på" } else { "av" });
                         if let Some(l) = link.as_ref() {
@@ -798,6 +809,7 @@ fn build_status(
         gps_fix: gps.is_some(),
         vesc_temps_c: board.map(|b| vec![b.temp_mos]).unwrap_or_default(),
         last_error: link.error.clone().or(fault_text.clone()),
+        stoppkanal: link.stoppkanal,
         link_quality: relay_protocol::LinkQuality::Green,
         battery_voltage: board.map(|b| b.v_in),
         vescs_responding: t.vescs.iter().filter(|e| e.is_fresh()).map(|e| e.can_id).collect(),

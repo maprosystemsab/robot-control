@@ -179,7 +179,12 @@ pub struct LinkStatus {
     pub connected: bool,
     /// Varför länken inte är uppe, om den borde vara det.
     pub error: Option<String>,
+    /// En annan dator styr (Car_Client gjorde oss till stoppklient, A6): bara STOPP går fram.
+    pub stoppkanal: bool,
 }
+
+/// Texten när en annan dator styr och robotd bara kan stoppa (A6).
+pub const TEXT_STOPPKANAL: &str = "En annan dator styr roboten (RControlStation?). Härifrån går bara STOPP fram.";
 
 /// Omsändning under körning, samma takt som RControlStation (`rcResendTick`).
 /// Oftare än så svämmar firmwarens "Activity …"-utskrift över.
@@ -220,9 +225,12 @@ pub enum ConfigRequest {
     TestSpin(u8, oneshot::Sender<Result<(), String>>),
     /// Terminalkommando utan svar (t.ex. `autocentrering pa`).
     Terminal(String),
-    /// ÅTERSTÄLL efter ett nödstopp (A1): `CMD_EMERGENCY_STOP` (76), som släpper spärren i
-    /// Car_Client och firmwaren. Inget svar.
+    /// ÅTERSTÄLL efter ett nödstopp (A1): `[id][76][1]`, som släpper spärren i Car_Client och
+    /// firmwaren. Inget svar.
     Aterstall,
+    /// STOPP (A6): `[id][76]`, allt stannar, släpper ingen spärr. Det enda som går fram i
+    /// stoppkanalen. Inget svar.
+    Stopp,
     /// Läs hela inställningen otolkad (säkerhetskopian före en firmwareuppdatering).
     ReadRaw(oneshot::Sender<Result<Vec<u8>, String>>),
     /// Skriv tillbaka en otolkad inställning och kontrolläs. Svaret är det som står på
@@ -247,6 +255,9 @@ impl ConfigRequest {
             }
             ConfigRequest::Aterstall => {
                 tracing::warn!("ÅTERSTÄLL (76) skickades inte: {why}");
+            }
+            ConfigRequest::Stopp => {
+                tracing::error!("STOPP (76) skickades inte: {why}");
             }
         }
     }
@@ -401,7 +412,7 @@ async fn run(params: LinkParams, mut wanted: watch::Receiver<bool>, mut ch: Chan
         let error = match CarClientLink::connect(params.addr).await {
             Ok(link) => {
                 failures = 0;
-                ch.status.send_replace(LinkStatus { connected: true, error: None });
+                ch.status.send_replace(LinkStatus { connected: true, error: None, stoppkanal: false });
                 tracing::info!("Klient ansluten — robotd tar Car_Client-länken (RControlStation kan inte ansluta nu).");
                 let started = Instant::now();
                 let res = session(link, &params, &mut wanted, &mut ch).await;
@@ -431,7 +442,7 @@ async fn run(params: LinkParams, mut wanted: watch::Receiver<bool>, mut ch: Chan
                 format!("når inte Car_Client ({e})")
             }
         };
-        ch.status.send_replace(LinkStatus { connected: false, error: Some(error.clone()) });
+        ch.status.send_replace(LinkStatus { connected: false, error: Some(error.clone()), stoppkanal: false });
         if !wait_or_release(RECONNECT_DELAY, &mut wanted, &mut ch, &error).await {
             return;
         }
@@ -458,17 +469,19 @@ async fn session(
     let mut angle_unanswered: u32 = 0;
     let mut angle_supported = p.steering_sensor;
     let mut huvudloop_tyst = false;
+    // Car_Client har gjort oss till stoppklient (A6): bara ÅTERSTÄLL/STOPP skickas.
+    let mut stoppkanal = false;
 
     loop {
         tokio::select! {
             _ = tick.tick() => {}
             _ = hjartslag.tick() => {
                 // Bara medan huvudloopen lever (L1): annars stoppar styrkortet på sin heartbeat-tid.
-                if ch.liv.alder() <= LIV_GRANS {
+                if ch.liv.alder() <= LIV_GRANS && !stoppkanal {
                     link.send_raw_payload(&vesc_can::make_heartbeat(p.car_id)).await?;
                 }
             }
-            _ = poll.tick() => {
+            _ = poll.tick(), if !stoppkanal => {
                 link.send_raw_payload(&vesc_can::make_state_request(p.car_id)).await?;
                 link.send_raw_payload(&vesc_can::make_vesc_status_request(p.car_id)).await?;
                 poll_count += 1;
@@ -491,6 +504,9 @@ async fn session(
                 if changed.is_err() {
                     return Ok(SessionEnd::MainGone);
                 }
+                if !*wanted.borrow() && stoppkanal {
+                    return Ok(SessionEnd::Released);
+                }
                 if !*wanted.borrow() {
                     // Lämna motorerna i vila innan anslutningen släpps.
                     link.send_raw_payload(&vesc_can::make_rc_control_adv(p.car_id, p.speed_activity, 0.0)).await?;
@@ -500,11 +516,19 @@ async fn session(
             }
             req = ch.scans.recv(), if pending_scan.is_none() => {
                 let Some(reply) = req else { return Ok(SessionEnd::MainGone) };
+                if stoppkanal {
+                    let _ = reply.send(Err(TEXT_STOPPKANAL.to_string()));
+                    continue;
+                }
                 link.send_raw_payload(&vesc_can::make_vesc_ping_request(p.car_id)).await?;
                 pending_scan = Some((reply, ScanPhase::Ping, Instant::now() + PING_TIMEOUT));
             }
             req = ch.config.recv() => {
                 let Some(req) = req else { return Ok(SessionEnd::MainGone) };
+                if stoppkanal && !matches!(req, ConfigRequest::Stopp) {
+                    req.fail(TEXT_STOPPKANAL);
+                    continue;
+                }
                 // Tar upp till några sekunder; styrvärden skickas inte under tiden,
                 // därför tillåter huvudloopen bara detta när roboten står stilla.
                 handle_config(&mut link, p.car_id, req).await?;
@@ -512,6 +536,14 @@ async fn session(
             }
             packets = link.poll_packets() => {
                 for pkt in packets? {
+                    if vesc_can::ar_stoppkanal(&pkt) {
+                        if !stoppkanal {
+                            stoppkanal = true;
+                            tracing::warn!("Car_Client: en annan dator styr, robotd är stoppklient (bara STOPP går fram).");
+                            ch.status.send_replace(LinkStatus { connected: false, error: Some(TEXT_STOPPKANAL.to_string()), stoppkanal: true });
+                        }
+                        continue;
+                    }
                     if let Some(ids) = vesc_can::parse_vesc_ping_reply(&pkt) {
                         if let Some((reply, ScanPhase::Ping, _)) = pending_scan.take() {
                             let _ = reply.send(Ok(ids));
@@ -579,7 +611,7 @@ async fn session(
             }
         }
         let sp = if tyst { DriveSetpoint::default() } else { *ch.setpoint.borrow() };
-        if should_send(sp, last_sent, now) {
+        if !stoppkanal && should_send(sp, last_sent, now) {
             link.send_raw_payload(&vesc_can::make_rc_control_adv(p.car_id, p.speed_activity, sp.speed))
                 .await?;
             // Under vändning (och en gång efteråt, med 0) går spaken till vändningen.
@@ -665,7 +697,11 @@ async fn handle_config(link: &mut CarClientLink, car_id: u8, req: ConfigRequest)
             link.send_raw_payload(&vesc_can::make_terminal_cmd(car_id, &cmd)).await?;
         }
         ConfigRequest::Aterstall => {
-            tracing::warn!("Nödstopp: ÅTERSTÄLL (76) till Car_Client och styrkortet.");
+            tracing::warn!("Nödstopp: ÅTERSTÄLL (76 med återställningsflagga) till Car_Client och styrkortet.");
+            link.send_raw_payload(&vesc_can::make_aterstall(car_id)).await?;
+        }
+        ConfigRequest::Stopp => {
+            tracing::warn!("STOPP (76) till Car_Client och styrkortet.");
             link.send_raw_payload(&vesc_can::make_emergency_stop(car_id)).await?;
         }
         ConfigRequest::ReadRaw(reply) => {
@@ -1003,7 +1039,30 @@ mod tests {
             .unwrap();
         h.config.send(ConfigRequest::Aterstall).await.unwrap();
         let p = read_cmd(&mut sock, vesc_can::CMD_EMERGENCY_STOP, 1).await;
-        assert_eq!(p[0], vec![4, 76]);
+        assert_eq!(p[0], vec![4, 76, 1], "ÅTERSTÄLL har återställningsflaggan");
+    }
+
+    /// A6: en annan dator styr (RControlStation), och nya Car_Client gör robotd till stoppklient
+    /// ([id][148][1]). Länken räknas då inte som ansluten, skickar inga körvärden eller
+    /// hjärtslag, säger varför, och ÅTERSTÄLL/STOPP (76) går fortfarande ut.
+    #[tokio::test]
+    async fn stoppkanalen_skickar_bara_stopp() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (_wanted_tx, wanted) = watch::channel(true);
+        let mut h = spawn(params(listener.local_addr().unwrap()), wanted);
+        let _liv = hall_vid_liv(&h);
+        let (mut sock, _) = listener.accept().await.unwrap();
+        sock.write_all(&encode_packet(&[4, vesc_can::CMD_STOPPKANAL, 1])).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), h.status.wait_for(|s| s.stoppkanal)).await.unwrap().unwrap();
+        assert!(!h.status.borrow().connected);
+        assert!(h.status.borrow().error.as_deref().is_some_and(|e| e.contains("STOPP")), "{:?}", h.status.borrow().error);
+        let _ = las_allt(&mut sock, Duration::from_millis(150)).await; // det som redan var på väg
+        h.setpoint.send(sp(0.3, 0.1)).unwrap();
+        let p = las_allt(&mut sock, Duration::from_millis(1000)).await;
+        assert!(p.is_empty(), "inget annat än stopp ska skickas i stoppkanalen: {p:?}");
+        h.config.send(ConfigRequest::Stopp).await.unwrap();
+        let p = read_cmd(&mut sock, vesc_can::CMD_EMERGENCY_STOP, 1).await;
+        assert_eq!(p[0], vec![4, 76], "STOPP utan återställningsflagga");
     }
 
     /// Håller länkens livstecken färskt som huvudloopen gör (var 20:e ms), tills uppgiften avbryts.

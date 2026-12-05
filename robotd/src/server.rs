@@ -66,6 +66,8 @@ pub enum RobotRequest {
     GetDriveLog { name: String, respond_to: mpsc::Sender<RobotMessage> },
     TestSpinVesc { can_id: u8, respond_to: mpsc::Sender<RobotMessage> },
     SetAutocenter { on: bool },
+    /// STOPP när en annan dator styr (stoppkanalen, A6). Från vem som helst.
+    Stopp,
     /// Styrkortets firmware: sök, uppdatera, återställ. Bara förare.
     Firmware { kommando: relay_protocol::firmware::FirmwareKommando, respond_to: mpsc::Sender<RobotMessage> },
     /// Robotens eget program: sök ny version, uppdatera. Bara förare.
@@ -370,6 +372,10 @@ async fn handle_socket(
                                 let _ = state.request_tx.send(RobotRequest::SetAutocenter { on }).await;
                             }
                             Ok(ClientMessage::SetAutocenter { .. }) => {}
+                            // STOPP i stoppkanalen (A6): från alla anslutna, stopp är alltid tillåtet.
+                            Ok(ClientMessage::Stopp) => {
+                                let _ = state.request_tx.send(RobotRequest::Stopp).await;
+                            }
                             Ok(ClientMessage::Firmware(kommando)) if is_driver => {
                                 let _ = state.request_tx.send(RobotRequest::Firmware { kommando, respond_to: out_tx.clone() }).await;
                             }

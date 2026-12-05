@@ -67,6 +67,10 @@ pub enum ClientMessage {
     TestSpinVesc { can_id: u8 },
     /// Knappen Autocentrering (firmware 30.18): på/av, sparas i styrkortet. Bara förare.
     SetAutocenter { on: bool },
+    /// STOPP när en annan dator styr ([`StatusUpdate::stoppkanal`], A6): robotd skickar
+    /// CMD_EMERGENCY_STOP (76) till Car_Client, som stoppar allt tills föraren där återställer.
+    /// Går fram från alla anslutna (stopp är alltid tillåtet).
+    Stopp,
     /// Styrkortets firmware: sök ny, uppdatera, återställ. Bara föraren. Roboten hämtar och
     /// kontrollerar allt själv; läget kommer i `StatusUpdate::firmware`, ett nej som
     /// `RobotMessage::FirmwareSvar`. Skickas bara till en robotd som har fältet i sin status
@@ -265,6 +269,10 @@ pub struct StatusUpdate {
     /// uppdatera sig själv härifrån (äldre robotd).
     #[serde(default)]
     pub program: Option<firmware::ProgramStatus>,
+    /// En annan dator styr roboten genom Car_Client (2026-12-05, riskanalysen F10/A6): robotd
+    /// är stoppklient och härifrån går bara STOPP fram ([`ClientMessage::Stopp`]).
+    #[serde(default)]
+    pub stoppkanal: bool,
 }
 
 /// Lidarns vy ovanifrån i robotens koordinater (x framåt, y åt vänster, meter).
@@ -326,4 +334,21 @@ pub enum VescRoleMsg {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VescProfileMsg {
     pub roller: std::collections::HashMap<u8, VescRoleMsg>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A6 (2026-12-05): stoppkanalen. En äldre robotd skickar inte fältet (falskt), och
+    /// klientens STOPP går som `"Stopp"`.
+    #[test]
+    fn stoppkanalen_i_protokollet() {
+        let s: StatusUpdate = serde_json::from_str(&serde_json::to_string(&StatusUpdate::default()).unwrap().replace(",\"stoppkanal\":false", "")).unwrap();
+        assert!(!s.stoppkanal);
+        let s = StatusUpdate { stoppkanal: true, ..Default::default() };
+        let t: StatusUpdate = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
+        assert!(t.stoppkanal);
+        assert_eq!(serde_json::to_string(&ClientMessage::Stopp).unwrap(), "\"Stopp\"");
+    }
 }

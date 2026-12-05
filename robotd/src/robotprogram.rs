@@ -206,6 +206,8 @@ pub fn sparra_under_bytet(req: RobotRequest, sparrat: bool) -> Option<RobotReque
         // av en lägesbild som kan vara några sekunder gammal (granskningen 2026-12-04b, fynd 6).
         RobotRequest::Firmware { kommando: FirmwareKommando::Uppdatera { .. } | FirmwareKommando::Aterstall, respond_to } => (respond_to, RobotMessage::FirmwareSvar { ok: false, text: text() }),
         // Att slå AV autocentreringen stoppar något och går igenom. På har inget svar: den görs bara inte.
+        // STOPP går alltid fram, även medan programmet byts.
+        req @ RobotRequest::Stopp => return Some(req),
         req @ RobotRequest::SetAutocenter { on: false } => return Some(req),
         RobotRequest::SetAutocenter { .. } => return None,
         req @ (RobotRequest::ReadActuators { .. } | RobotRequest::ListDriveLogs { .. } | RobotRequest::GetDriveLog { .. } | RobotRequest::Firmware { kommando: FirmwareKommando::Sok, .. } | RobotRequest::Program { .. }) => return Some(req),
