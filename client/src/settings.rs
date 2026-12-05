@@ -15,14 +15,18 @@ use relay_protocol::{ActuatorConfig, ActuatorSlot};
 use crate::net::ActuatorReply;
 
 /// Aktiviteter på styrkortet, samma nummer som RControlStation:s "controls"
-/// (dosan skickar dem i CMD_RC_CONTROL_ADV). robotd kör med 10 och 11.
+/// (dosan skickar dem i CMD_RC_CONTROL_ADV). robotd kör med 10 och 11, eller drivsidorna
+/// var för sig med 20/21 (RobAnt, firmware 30.6+). 22 är vändningens kommando, ingen
+/// aktuatoraktivitet. 12 ("Emergency Stop" i RControlStation) gör ingenting i firmwaren och
+/// finns inte med (riskanalysen L16).
 const ACTIVITIES: &[(u16, &str)] = &[
     (10, "Fart (Speed Control)"),
     (11, "Styrning (Steering Control)"),
+    (20, "Fart vänster drivsida"),
+    (21, "Fart höger drivsida"),
     (7, "Främre lyft (Front Lift)"),
     (8, "Bakre lyft (Rear Lift)"),
     (9, "Redskapsposition (Implement Position)"),
-    (12, "Nödstopp (Emergency Stop)"),
 ];
 
 /// Lägen som firmware kör för VESC (motor_set_vesc_value).
@@ -520,5 +524,21 @@ impl SettingsView {
         }
         net.save_vesc_profile(relay_protocol::VescProfileMsg { roller });
         // `dirty` rensas när VescProfileSaved kommer tillbaka (se poll_net).
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Riskanalysen L10/L16 (2026-12-04): drivsidorna var för sig (20/21, FMV 1 sedan 3/12)
+    /// ska gå att välja, och 12 ("Emergency Stop" i RControlStation) gör ingenting i firmwaren
+    /// (`motor_control.h`), så den får inte se ut som ett nödstopp i listan.
+    #[test]
+    fn aktiviteterna_har_drivsidorna_men_inte_tolv() {
+        let nummer: Vec<u16> = ACTIVITIES.iter().map(|(n, _)| *n).collect();
+        assert!(nummer.contains(&20) && nummer.contains(&21), "{nummer:?}");
+        assert!(!nummer.contains(&12), "{nummer:?}");
+        assert!(!ACTIVITIES.iter().any(|(_, t)| t.to_lowercase().contains("nödstopp")));
     }
 }
