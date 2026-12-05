@@ -279,6 +279,14 @@ async fn main() {
                         estop_state = read;
                     }
                 }
+                // Länken är inte ansluten som förare (nere, Car_Client upptagen, stoppkanal): ny
+                // AKTIVERA krävs, så att roboten inte kör på spakläget när länken kommer tillbaka.
+                if link.as_ref().is_some_and(|l| kraver_ny_aktivera(&l.status.borrow())) {
+                    estop_needs_reactivate = true;
+                    target_throttle = 0.0;
+                    target_steering = 0.0;
+                    target_pivot = false;
+                }
                 let estop_active = estop_state.is_some_and(|s| s != estop::Estop::Ok);
                 if estop_active {
                     estop_needs_reactivate = true;
@@ -628,12 +636,14 @@ async fn main() {
                     }
                     RobotRequest::Stopp => {
                         // Stoppkanalen (A6): en annan dator styr genom Car_Client, och därifrån
-                        // stoppar Car_Client allt på 76 tills föraren där återställer.
-                        tracing::warn!("STOPP från klienten (stoppkanalen): skickar 76 till Car_Client.");
+                        // stoppar Car_Client allt på 76 tills föraren där återställer. Bara i
+                        // stoppkanalen (annars är AKTIVERA av stoppet, och en tittare ska inte
+                        // kunna rycka i roboten med upprepade 76).
                         target_throttle = 0.0;
                         target_steering = 0.0;
                         target_pivot = false;
-                        if let Some(l) = &link {
+                        if let Some(l) = link.as_ref().filter(|l| l.status.borrow().stoppkanal) {
+                            tracing::warn!("STOPP från klienten (stoppkanalen): skickar 76 till Car_Client.");
                             let _ = l.config.try_send(car_client_link::ConfigRequest::Stopp);
                         }
                     }
@@ -790,6 +800,11 @@ fn pivot_setpoint(d: &config::DriveConfig, steering: f32) -> car_client_link::Dr
 /// inte en fullständig internetkontroll.
 /// StatusUpdate till klienterna från länkens läge, styrkortets telemetri,
 /// fordonsberäkningarna och routerns signal.
+/// Ska robotd kräva ny AKTIVERA? Ja när länken till Car_Client inte är ansluten som förare.
+fn kraver_ny_aktivera(s: &car_client_link::LinkStatus) -> bool {
+    !s.connected
+}
+
 fn build_status(
     link: &car_client_link::LinkStatus,
     t: &car_client_link::Telemetry,
@@ -859,6 +874,17 @@ fn check_usb(device_path: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Granskningen av A6: när länken inte är ansluten som förare (stoppkanal, nere, Car_Client
+    /// upptagen) kräver robotd ny AKTIVERA. Annars körde roboten direkt på spakläget när
+    /// stoppkanalen blev förare igen.
+    #[test]
+    fn ny_aktivera_kravs_nar_lanken_inte_ar_forare() {
+        use car_client_link::LinkStatus;
+        assert!(!kraver_ny_aktivera(&LinkStatus { connected: true, error: None, stoppkanal: false }));
+        assert!(kraver_ny_aktivera(&LinkStatus { connected: false, error: None, stoppkanal: false }));
+        assert!(kraver_ny_aktivera(&LinkStatus { connected: false, error: Some("x".into()), stoppkanal: true }));
+    }
 
     #[test]
     fn status_med_fordonsdata() {

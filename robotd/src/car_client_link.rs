@@ -529,6 +529,14 @@ async fn session(
                     req.fail(TEXT_STOPPKANAL);
                     continue;
                 }
+                if matches!(req, ConfigRequest::Aterstall) {
+                    // Gamla "intryckt"/"spärrad" ska inte ligga kvar i fönstret efter ÅTERSTÄLL
+                    // (föraren skulle annars behöva slå av AKTIVERA en gång till).
+                    ch.telemetry.send_modify(|t| {
+                        t.nodstopp_143[1] = None;
+                        t.nodstopp_143[2] = None;
+                    });
+                }
                 // Tar upp till några sekunder; styrvärden skickas inte under tiden,
                 // därför tillåter huvudloopen bara detta när roboten står stilla.
                 handle_config(&mut link, p.car_id, req).await?;
