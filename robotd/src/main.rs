@@ -222,6 +222,11 @@ async fn main() {
                 let now = Instant::now();
                 let dt = now.duration_since(last_tick).as_secs_f32();
                 last_tick = now;
+                // Livstecknet till länken (L1): slutar det komma skickar länken noll och inga
+                // hjärtslag, så att styrkortet stoppar om huvudloopen hänger sig.
+                if let Some(l) = &link {
+                    l.liv.sla();
+                }
 
                 // Robotens program är bytt (eller återställt): avsluta ordnat, så att systemd
                 // startar programmet som nu ligger på plats. Spärrarna har redan sett till att

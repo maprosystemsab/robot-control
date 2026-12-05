@@ -223,8 +223,35 @@ const CONFIG_TIMEOUT: Duration = Duration::from_secs(3);
 /// Styrkortet sparar i sitt EEPROM innan det kvitterar — ge det tid.
 const CONFIG_WRITE_TIMEOUT: Duration = Duration::from_secs(8);
 
+/// Huvudloopens livstecken (riskanalysen L1, 2026-12-05). Länkuppgiften är en egen uppgift
+/// och skulle annars fortsätta skicka hjärtslag och det senaste körvärdet även om huvudloopen
+/// hängt sig (blockerande I/O, dödläge): styrkortet trodde då att allt var väl. Huvudloopen
+/// slår livstecknet varje varv (50 Hz); är det äldre än [`LIV_GRANS`] skickar länken noll och
+/// inga hjärtslag, så att styrkortet stoppar på sin heartbeat-tid.
+#[derive(Clone)]
+pub struct Livstecken(std::sync::Arc<std::sync::Mutex<std::time::Instant>>);
+
+impl Livstecken {
+    fn ny() -> Self {
+        Self(std::sync::Arc::new(std::sync::Mutex::new(std::time::Instant::now())))
+    }
+
+    /// Huvudloopen lever.
+    pub fn sla(&self) {
+        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = std::time::Instant::now();
+    }
+
+    fn alder(&self) -> Duration {
+        self.0.lock().unwrap_or_else(|e| e.into_inner()).elapsed()
+    }
+}
+
+/// Äldre livstecken än så: huvudloopen räknas som hängd (den slår var 20:e ms).
+const LIV_GRANS: Duration = Duration::from_millis(500);
+
 pub struct LinkHandle {
     pub setpoint: watch::Sender<DriveSetpoint>,
+    pub liv: Livstecken,
     pub scan: mpsc::Sender<ScanReply>,
     pub config: mpsc::Sender<ConfigRequest>,
     pub status: watch::Receiver<LinkStatus>,
@@ -265,22 +292,25 @@ pub fn spawn(params: LinkParams, wanted: watch::Receiver<bool>) -> LinkHandle {
     let (config_tx, config_rx) = mpsc::channel(2);
     let (status_tx, status_rx) = watch::channel(LinkStatus::default());
     let (telemetry_tx, telemetry_rx) = watch::channel(Telemetry::default());
+    let liv = Livstecken::ny();
     tokio::spawn(run(
         params,
         wanted,
         Channels {
             setpoint: setpoint_rx,
+            liv: liv.clone(),
             scans: scan_rx,
             config: config_rx,
             status: status_tx,
             telemetry: telemetry_tx,
         },
     ));
-    LinkHandle { setpoint: setpoint_tx, scan: scan_tx, config: config_tx, status: status_rx, telemetry: telemetry_rx }
+    LinkHandle { setpoint: setpoint_tx, liv, scan: scan_tx, config: config_tx, status: status_rx, telemetry: telemetry_rx }
 }
 
 struct Channels {
     setpoint: watch::Receiver<DriveSetpoint>,
+    liv: Livstecken,
     scans: mpsc::Receiver<ScanReply>,
     config: mpsc::Receiver<ConfigRequest>,
     status: watch::Sender<LinkStatus>,
@@ -394,12 +424,16 @@ async fn session(
     let mut poll_count: u32 = 0;
     let mut angle_unanswered: u32 = 0;
     let mut angle_supported = p.steering_sensor;
+    let mut huvudloop_tyst = false;
 
     loop {
         tokio::select! {
             _ = tick.tick() => {}
             _ = hjartslag.tick() => {
-                link.send_raw_payload(&vesc_can::make_heartbeat(p.car_id)).await?;
+                // Bara medan huvudloopen lever (L1): annars stoppar styrkortet på sin heartbeat-tid.
+                if ch.liv.alder() <= LIV_GRANS {
+                    link.send_raw_payload(&vesc_can::make_heartbeat(p.car_id)).await?;
+                }
             }
             _ = poll.tick() => {
                 link.send_raw_payload(&vesc_can::make_state_request(p.car_id)).await?;
@@ -500,7 +534,16 @@ async fn session(
             }
         }
 
-        let sp = *ch.setpoint.borrow();
+        let tyst = ch.liv.alder() > LIV_GRANS;
+        if tyst != huvudloop_tyst {
+            huvudloop_tyst = tyst;
+            if tyst {
+                tracing::error!("robotd:s huvudloop svarar inte (inget livstecken på {LIV_GRANS:?}): skickar noll och inga hjärtslag, styrkortet stoppar.");
+            } else {
+                tracing::warn!("robotd:s huvudloop svarar igen.");
+            }
+        }
+        let sp = if tyst { DriveSetpoint::default() } else { *ch.setpoint.borrow() };
         if should_send(sp, last_sent, now) {
             link.send_raw_payload(&vesc_can::make_rc_control_adv(p.car_id, p.speed_activity, sp.speed))
                 .await?;
@@ -683,6 +726,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (_wanted_tx, wanted) = watch::channel(true);
         let mut h = spawn(params(listener.local_addr().unwrap()), wanted);
+        let _liv = hall_vid_liv(&h);
         let (mut sock, _) = listener.accept().await.unwrap();
 
         // Först en nolla till båda aktiviteterna.
@@ -750,6 +794,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (_wanted_tx, wanted) = watch::channel(true);
         let h = spawn(params(listener.local_addr().unwrap()), wanted);
+        let _liv = hall_vid_liv(&h);
         let (mut sock, _) = listener.accept().await.unwrap();
 
         let (tx, mut rx) = oneshot::channel();
@@ -784,6 +829,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (wanted_tx, wanted) = watch::channel(false);
         let h = spawn(params(listener.local_addr().unwrap()), wanted);
+        let _liv = hall_vid_liv(&h);
 
         let early = tokio::time::timeout(Duration::from_millis(300), listener.accept()).await;
         assert!(early.is_err(), "robotd anslöt till Car_Client utan klient");
@@ -816,6 +862,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let (_wanted_tx, wanted) = watch::channel(true);
         let h = spawn(params(listener.local_addr().unwrap()), wanted);
+        let _liv = hall_vid_liv(&h);
         let (mut sock, _) = listener.accept().await.unwrap();
 
         let original = board_config::fake_body("log", &[(0, 28, 10, 0), (0, 36, 10, 0), (0, 76, 11, 0), (0, 0, 0, 0)], 3);
@@ -878,6 +925,68 @@ mod tests {
         let last = *diff.last().unwrap();
         assert!(last - first < 34, "ändringar utanför aktuatorblocket: {first}..{last}");
         assert_eq!(original.len(), stored.len());
+    }
+
+    /// Håller länkens livstecken färskt som huvudloopen gör (var 20:e ms), tills uppgiften avbryts.
+    fn hall_vid_liv(h: &LinkHandle) -> tokio::task::JoinHandle<()> {
+        let liv = h.liv.clone();
+        tokio::spawn(async move {
+            loop {
+                liv.sla();
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        })
+    }
+
+    /// Alla paket som kommer under `tid`.
+    async fn las_allt(sock: &mut TcpStream, tid: Duration) -> Vec<Vec<u8>> {
+        let mut buf = Vec::new();
+        let mut out = Vec::new();
+        let slut = Instant::now() + tid;
+        loop {
+            let kvar = slut.saturating_duration_since(Instant::now());
+            let mut tmp = [0u8; 1024];
+            match tokio::time::timeout(kvar, sock.read(&mut tmp)).await {
+                Ok(Ok(k)) if k > 0 => buf.extend_from_slice(&tmp[..k]),
+                _ => break,
+            }
+            while let Ok((payload, used)) = try_decode_packet(&buf) {
+                buf.drain(..used);
+                out.push(payload);
+            }
+        }
+        out
+    }
+
+    /// Riskanalysen L1 (A2): hänger robotd:s huvudloop slutar livstecknen. Då ska länken sluta
+    /// skicka hjärtslag (styrkortet stoppar själv inom sin heartbeat-tid) och skicka noll i
+    /// stället för det senaste körvärdet.
+    #[tokio::test]
+    async fn tyst_huvudloop_stoppar_hjartslag_och_korning() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (_wanted_tx, wanted) = watch::channel(true);
+        let h = spawn(params(listener.local_addr().unwrap()), wanted);
+        let liv = hall_vid_liv(&h);
+        let (mut sock, _) = listener.accept().await.unwrap();
+
+        h.setpoint.send(sp(0.2, 0.0)).unwrap();
+        let p = las_allt(&mut sock, Duration::from_millis(500)).await;
+        assert!(p.contains(&vesc_can::make_rc_control_adv(4, 10, 0.2)), "kör medan huvudloopen lever");
+        assert!(p.iter().any(|p| p[1] == vesc_can::CMD_HEARTBEAT), "hjärtslag medan huvudloopen lever");
+
+        // Huvudloopen hänger: setpointen står kvar på 0,2 men inga livstecken kommer.
+        liv.abort();
+        let p = las_allt(&mut sock, Duration::from_millis(800)).await;
+        assert!(p.contains(&vesc_can::make_rc_control_adv(4, 10, 0.0)), "noll inom 0,8 s: {p:?}");
+        let p = las_allt(&mut sock, Duration::from_millis(1200)).await;
+        assert!(!p.iter().any(|p| p[1] == vesc_can::CMD_HEARTBEAT), "inga hjärtslag när huvudloopen är tyst");
+        assert!(!p.contains(&vesc_can::make_rc_control_adv(4, 10, 0.2)), "det gamla körvärdet skickas inte");
+
+        // Huvudloopen kommer tillbaka: hjärtslagen och körvärdet med den.
+        let _liv = hall_vid_liv(&h);
+        let p = las_allt(&mut sock, Duration::from_millis(600)).await;
+        assert!(p.iter().any(|p| p[1] == vesc_can::CMD_HEARTBEAT));
+        assert!(p.contains(&vesc_can::make_rc_control_adv(4, 10, 0.2)));
     }
 
     #[tokio::test]
