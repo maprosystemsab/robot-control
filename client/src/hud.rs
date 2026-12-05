@@ -248,7 +248,7 @@ pub fn estop_text(state: Option<&str>) -> Option<&'static str> {
     match state? {
         "ok" => None,
         "intryckt" => Some("⛔ NÖDSTOPP INTRYCKT"),
-        "sparrad" => Some("Nödstopp utdraget – släpper spärren…"),
+        "sparrad" => Some("Nödstopp utdraget – slå av AKTIVERA för att återställa"),
         _ => Some("⛔ NÖDSTOPP: knappen går inte att läsa (kabel?)"),
     }
 }
@@ -256,6 +256,13 @@ pub fn estop_text(state: Option<&str>) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A1 (2026-12-05): spärren släpps inte längre av sig själv, föraren kvitterar med AKTIVERA av.
+    #[test]
+    fn utdraget_nodstopp_sager_hur_man_aterstaller() {
+        let t = estop_text(Some("sparrad")).unwrap();
+        assert!(t.contains("AKTIVERA"), "{t}");
+    }
 
     #[test]
     fn signalstaplar() {

@@ -144,6 +144,33 @@ pub struct Telemetry {
     pub autocenter: Option<u8>,
     /// Senaste GPS-positionen (ur styrkortets NMEA-rader) och när den kom.
     pub gps: Option<(vesc_can::GpsPosition, Instant)>,
+    /// När paket 143 (nödstoppet) senast kom med läge 0, 1, 2 och 3 eller högre. Två källor
+    /// skickar det med samma nummer (Car_Client och firmwaren), se [`Telemetry::kortets_nodstopp`].
+    pub nodstopp_143: [Option<Instant>; 4],
+}
+
+/// Så länge räknas ett läge i paket 143 (båda källorna skickar varje sekund).
+const NODSTOPP_FONSTER: Duration = Duration::from_millis(2500);
+/// Tyst så här länge efter att ha hörts: läget är fel (spärrat).
+const NODSTOPP_TYST: Duration = Duration::from_secs(3);
+
+impl Telemetry {
+    /// Nödstoppets läge enligt paket 143 (A3): det värsta läge som kommit de senaste 2,5 s.
+    /// `None` = inget 143 har kommit under den här anslutningen (inget nödstopp på kortet eller
+    /// i Car_Client). Har paketen kommit men tystnat i 3 s blir läget fel.
+    pub fn kortets_nodstopp(&self, now: Instant) -> Option<crate::estop::Estop> {
+        use crate::estop::{fran_143, varst};
+        let senast = self.nodstopp_143.iter().flatten().max()?;
+        if now.saturating_duration_since(*senast) > NODSTOPP_TYST {
+            return Some(crate::estop::Estop::Fault);
+        }
+        self.nodstopp_143
+            .iter()
+            .enumerate()
+            .filter(|(_, at)| at.is_some_and(|at| now.saturating_duration_since(at) <= NODSTOPP_FONSTER))
+            .map(|(lage, _)| fran_143(lage as u8))
+            .fold(None, |acc, e| varst(acc, Some(e)))
+    }
 }
 
 /// Länkens läge, för loggar, OLED och klientens statusrad.
@@ -193,6 +220,9 @@ pub enum ConfigRequest {
     TestSpin(u8, oneshot::Sender<Result<(), String>>),
     /// Terminalkommando utan svar (t.ex. `autocentrering pa`).
     Terminal(String),
+    /// ÅTERSTÄLL efter ett nödstopp (A1): `CMD_EMERGENCY_STOP` (76), som släpper spärren i
+    /// Car_Client och firmwaren. Inget svar.
+    Aterstall,
     /// Läs hela inställningen otolkad (säkerhetskopian före en firmwareuppdatering).
     ReadRaw(oneshot::Sender<Result<Vec<u8>, String>>),
     /// Skriv tillbaka en otolkad inställning och kontrolläs. Svaret är det som står på
@@ -214,6 +244,9 @@ impl ConfigRequest {
             }
             ConfigRequest::Terminal(cmd) => {
                 tracing::warn!("Terminalkommandot `{cmd}` skickades inte: {why}");
+            }
+            ConfigRequest::Aterstall => {
+                tracing::warn!("ÅTERSTÄLL (76) skickades inte: {why}");
             }
         }
     }
@@ -497,6 +530,8 @@ async fn session(
                             t.fw = fw;
                             t.board_at = Some(Instant::now());
                         });
+                    } else if let Some(lage) = vesc_can::parse_nodstopp_status(&pkt) {
+                        ch.telemetry.send_modify(|t| t.nodstopp_143[usize::from(lage.min(3))] = Some(Instant::now()));
                     } else if vesc_can::ar_lagesknappspaket(&pkt) {
                         ch.telemetry.send_modify(|t| t.lagesknapp_at = Some(Instant::now()));
                     } else if let Some(pos) = vesc_can::parse_nmea_gga(&pkt) {
@@ -628,6 +663,10 @@ async fn handle_config(link: &mut CarClientLink, car_id: u8, req: ConfigRequest)
         ConfigRequest::Terminal(cmd) => {
             tracing::info!("Terminalkommando till styrkortet: {cmd}");
             link.send_raw_payload(&vesc_can::make_terminal_cmd(car_id, &cmd)).await?;
+        }
+        ConfigRequest::Aterstall => {
+            tracing::warn!("Nödstopp: ÅTERSTÄLL (76) till Car_Client och styrkortet.");
+            link.send_raw_payload(&vesc_can::make_emergency_stop(car_id)).await?;
         }
         ConfigRequest::ReadRaw(reply) => {
             let r = request(link, &board_config::make_read_request(car_id), CONFIG_TIMEOUT, "läsning av inställningarna", board_config::parse_raw_read_reply).await?;
@@ -925,6 +964,46 @@ mod tests {
         let last = *diff.last().unwrap();
         assert!(last - first < 34, "ändringar utanför aktuatorblocket: {first}..{last}");
         assert_eq!(original.len(), stored.len());
+    }
+
+    /// A3: nödstoppspaketet 143 kommer från två håll med samma nummer: Car_Client (GPIO27) och
+    /// en firmware med nödstopp på DI1. Det värsta läget den senaste stunden gäller; har
+    /// paketen hörts men tystnat är läget fel (spärrat).
+    #[test]
+    fn kortets_nodstopp_ur_paket_143() {
+        use crate::estop::Estop;
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let mut t = Telemetry::default();
+        assert_eq!(t.kortets_nodstopp(t0), None, "aldrig hört: inget nödstopp på kortet");
+        t.nodstopp_143[0] = Some(t0);
+        assert_eq!(t.kortets_nodstopp(t0 + ms(500)), Some(Estop::Ok));
+        t.nodstopp_143[1] = Some(t0);
+        assert_eq!(t.kortets_nodstopp(t0 + ms(500)), Some(Estop::Pressed), "en källa intryckt räcker");
+        let mut t = Telemetry::default();
+        t.nodstopp_143[1] = Some(t0);
+        t.nodstopp_143[2] = Some(t0 + ms(3000));
+        assert_eq!(t.kortets_nodstopp(t0 + ms(3200)), Some(Estop::Latched), "intryckt för länge sedan räknas inte");
+        assert_eq!(t.kortets_nodstopp(t0 + ms(6500)), Some(Estop::Fault), "tystnat");
+    }
+
+    /// A3 + A1 mot en falsk Car_Client: paket 143 når telemetrin, och ÅTERSTÄLL går ut som 76.
+    #[tokio::test]
+    async fn nodstoppspaket_och_aterstall_mot_falsk_car_client() {
+        use crate::estop::Estop;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (_wanted_tx, wanted) = watch::channel(true);
+        let mut h = spawn(params(listener.local_addr().unwrap()), wanted);
+        let _liv = hall_vid_liv(&h);
+        let (mut sock, _) = listener.accept().await.unwrap();
+        sock.write_all(&encode_packet(&[4, vesc_can::CMD_NODSTOPP_STATUS, 2])).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(1), h.telemetry.wait_for(|t| t.kortets_nodstopp(Instant::now()) == Some(Estop::Latched)))
+            .await
+            .unwrap()
+            .unwrap();
+        h.config.send(ConfigRequest::Aterstall).await.unwrap();
+        let p = read_cmd(&mut sock, vesc_can::CMD_EMERGENCY_STOP, 1).await;
+        assert_eq!(p[0], vec![4, 76]);
     }
 
     /// Håller länkens livstecken färskt som huvudloopen gör (var 20:e ms), tills uppgiften avbryts.

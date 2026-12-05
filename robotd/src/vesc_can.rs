@@ -212,6 +212,23 @@ pub fn parse_fw_version(payload: &[u8]) -> Option<(u8, u8)> {
 /// på Pi:ns GPIO27, så det säger inte hur firmwaren är byggd.
 pub const CMD_LAGESKNAPP: u8 = 144;
 
+/// `[id][143][läge]`: nödstoppets läge, varje sekund från Car_Client (knappen på GPIO27) och
+/// från en firmware byggd med nödstopp på DI1 (MP101). 0 ok, 1 intryckt, 2 spärrad, 3 fel.
+pub const CMD_NODSTOPP_STATUS: u8 = 143;
+
+pub fn parse_nodstopp_status(payload: &[u8]) -> Option<u8> {
+    (payload.len() >= 3 && payload[1] == CMD_NODSTOPP_STATUS).then(|| payload[2])
+}
+
+/// `CMD_EMERGENCY_STOP` (76): allt stannar direkt (firmware 30.33+), och det är ÅTERSTÄLL:
+/// det enda som släpper nödstoppsspärren i Car_Client och firmwaren när knappen är ute
+/// (A1, 2026-12-05; förut släppte vilket "fart 0" som helst).
+pub const CMD_EMERGENCY_STOP: u8 = 76;
+
+pub fn make_emergency_stop(car_id: u8) -> Vec<u8> {
+    vec![car_id, CMD_EMERGENCY_STOP]
+}
+
 pub fn ar_lagesknappspaket(payload: &[u8]) -> bool {
     payload.len() >= 3 && payload[1] == CMD_LAGESKNAPP
 }

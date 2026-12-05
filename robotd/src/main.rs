@@ -215,6 +215,8 @@ async fn main() {
     let mut estop_state = estop::read();
     let mut estop_needs_reactivate = estop_state.is_some_and(|s| s != estop::Estop::Ok);
     let mut estop_tick: u32 = 0;
+    // När ÅTERSTÄLL (76) senast skickades, så att det inte skickas med varje kommando.
+    let mut aterstall_skickad: Option<Instant> = None;
 
     loop {
         tokio::select! {
@@ -264,7 +266,10 @@ async fn main() {
 
                 estop_tick = estop_tick.wrapping_add(1);
                 if estop_tick % 5 == 0 {
-                    let read = estop::read();
+                    // Car_Clients knapp (filen) och paket 143 (Car_Client och styrkortets DI1,
+                    // A3 2026-12-05): det värsta läget gäller.
+                    let kortet = link.as_ref().and_then(|l| l.telemetry.borrow().kortets_nodstopp(tokio::time::Instant::now()));
+                    let read = estop::varst(estop::read(), kortet);
                     if read != estop_state {
                         tracing::warn!(
                             "Nödstopp: {} -> {}",
@@ -474,9 +479,23 @@ async fn main() {
                 }
                 if estop_needs_reactivate {
                     // Spärren släpps först när knappen är ute och föraren har slagit av AKTIVERA.
-                    if !cmd.activated && estop_state.is_none_or(|s| s == estop::Estop::Ok) {
-                        estop_needs_reactivate = false;
-                        tracing::info!("Nödstopp: AKTIVERA av efter nödstoppet, körning tillåts igen");
+                    // Car_Clients och styrkortets spärrar släpps bara av ÅTERSTÄLL (76, A1
+                    // 2026-12-05): det skickas då, och robotd:s egen spärr släpps när läget är OK.
+                    match estop::kvittens(cmd.activated, estop_state) {
+                        estop::Kvittens::Slapp => {
+                            estop_needs_reactivate = false;
+                            tracing::info!("Nödstopp: AKTIVERA av efter nödstoppet, körning tillåts igen");
+                        }
+                        estop::Kvittens::Skicka76 => {
+                            if let Some(l) = &link {
+                                if aterstall_skickad.is_none_or(|t: Instant| t.elapsed() >= Duration::from_millis(500)) {
+                                    aterstall_skickad = Some(Instant::now());
+                                    tracing::info!("Nödstopp: knappen ute och AKTIVERA av, skickar ÅTERSTÄLL.");
+                                    let _ = l.config.try_send(car_client_link::ConfigRequest::Aterstall);
+                                }
+                            }
+                        }
+                        estop::Kvittens::Vanta => {}
                     }
                     target_throttle = 0.0;
                     target_steering = 0.0;
