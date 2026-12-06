@@ -13,6 +13,7 @@ mod robotprogram;
 mod router;
 mod serial_bridge;
 mod server;
+mod systemd_vakt;
 mod video;
 mod vehicle;
 mod vesc_can;
@@ -170,6 +171,23 @@ async fn main() {
     // Telefon/iPad: kamerabilden i webbläsaren (https, port 9443, se webb.rs).
     webb::spawn(&cfg.bind_addr);
 
+    // systemd-vakthunden (A2b): tillägget NotifyAccess=main läggs till robotd.service om det
+    // saknas (gäller från nästa start), och vakthunden slås på här under körning om systemd
+    // lyssnar. Se systemd_vakt.rs om varför den inte står som WatchdogSec i enhetsfilen.
+    if systemd_vakt::egen_enhet(std::path::Path::new("/")).as_deref() == Some("robotd.service") {
+        match systemd_vakt::installera_tillagg(std::path::Path::new("/"), "robotd.service") {
+            Ok(true) => {
+                tracing::info!("systemd-vakthundens tillägg skrivet; gäller från nästa start av robotd");
+                std::thread::spawn(|| {
+                    let _ = std::process::Command::new("systemctl").arg("daemon-reload").status();
+                });
+            }
+            Ok(false) => {}
+            Err(e) => tracing::warn!("Kunde inte skriva systemd-vakthundens tillägg: {e}"),
+        }
+    }
+    let mut systemd_vakt = systemd_vakt::Vakt::fran_miljo();
+
     let mut throttle_ramp = RateLimiter::new(2.0);
     let mut steering_ramp = RateLimiter::new(4.0);
     let mut watchdog = Watchdog::new(cfg.watchdog_soft_ms, cfg.watchdog_hard_ms);
@@ -228,6 +246,10 @@ async fn main() {
                 // hjärtslag, så att styrkortet stoppar om huvudloopen hänger sig.
                 if let Some(l) = &link {
                     l.liv.sla();
+                }
+                // systemd-vakthunden (A2b): tystnar huvudloopen i 5 s startar systemd om robotd.
+                if let Some(v) = systemd_vakt.as_mut() {
+                    v.mata(now);
                 }
 
                 // Robotens program är bytt (eller återställt): avsluta ordnat, så att systemd

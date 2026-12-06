@@ -63,6 +63,9 @@ Wants=network-online.target
 ExecStart=/usr/local/bin/robotd
 Restart=always
 RestartSec=2
+# robotd slår själv på systemds vakthund under körning (systemd_vakt.rs); en äldre robotd
+# som inte skickar något påverkas inte. Ingen WatchdogSec här av samma skäl.
+NotifyAccess=main
 User=root
 
 [Install]
