@@ -74,6 +74,7 @@ void showHelp()
     qDebug() << "--simuwben [port]:[rateHz] : Enable simulator UWB emulation output on TCP port port at rateHz Hz";
     qDebug() << "--setid [id] : Override ID of board";
     qDebug() << "--nodstopp-gpio [n] : Nödstopp (NC-brytare mellan GPIO n och GND). Bruten krets spärrar all körning";
+    qDebug() << "--udp-styrning : Tillåt körkommandon över UDP (förvalt sedan 2026-12-05: bara frågor och stopp över UDP)";
     qDebug() << "--broadcastcarstate : Broadcast state received from car on TCP Port 2102";
 #ifdef HAS_GUI
     qDebug() << "--usegui : Use QML GUI";
@@ -154,6 +155,7 @@ int main(int argc, char *argv[])
     int simUwbTcpPort = -1;
     int carId = -1;
     int nodstoppGpio = -1;
+    bool udpStyrning = false;
     bool broadcastCarState = false;
     std::unique_ptr<CarStateBroadcaster> carstatebroadcaster;
 
@@ -448,6 +450,11 @@ int main(int argc, char *argv[])
             }
         }
 
+        if (str == "--udp-styrning") {
+            udpStyrning = true;
+            found = true;
+        }
+
         if (str == "--nodstopp-gpio") {
             if ((i + 1) < args.size()) {
                 i++;
@@ -512,6 +519,7 @@ int main(int argc, char *argv[])
 #endif
 
     car.setCarIdToSet(carId);
+    car.setUdpStyrning(udpStyrning);
     if (nodstoppGpio >= 0) {
         car.enableNodstopp(nodstoppGpio);
     }

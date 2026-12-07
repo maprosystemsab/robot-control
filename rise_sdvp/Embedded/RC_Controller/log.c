@@ -21,6 +21,7 @@
 #include "servo_simple.h"
 #include "comm_can.h"
 #include "ch.h"
+#include "tid.h"
 #include "hal.h"
 
 #include <string.h>
@@ -331,7 +332,7 @@ static void print_log_ext(void) {
 	pos_get_pos(&pos);
 	pos_get_gps(&gps);
 	pos_get_imu(accel, 0, mag);
-	uint32_t time = ST2MS(chVTGetSystemTimeX());
+	uint32_t time = tid_st_till_ms(chVTGetSystemTimeX());	// 30.33: ST2MS slog över var 429,5:e s
 	uint32_t ms_today = pos_get_ms_today();
 
 	printf_blocking(m_log_ext_mode == LOG_EXT_ETHERNET,

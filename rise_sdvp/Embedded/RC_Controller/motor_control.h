@@ -43,6 +43,10 @@ void motor_set_steering_autopilot(float steering_angle, float circle_radius);
 void motor_set_speed_autopilot(float speed);
 void motor_handle_route_end(void);
 void motor_stop(void);
+void motor_nodstopp(void);
+void motor_ap_stoppad(void);
+void motor_broms(float current);
+bool motor_kor(void);
 void motor_set_vesc_value(int id, float value,motor_control_mode mode);
 bool motor_test_spin(uint8_t vesc_id);
 

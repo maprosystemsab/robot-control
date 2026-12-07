@@ -33,6 +33,7 @@ SOURCES += main.cpp \
     utility.cpp \
     carclient.cpp \
     nodstopp.cpp \
+    nodstopp_regel.cpp \
     locpoint.cpp \
     rtcm3_simple.c \
     ublox.cpp \
@@ -55,6 +56,7 @@ HEADERS += \
     utility.h \
     carclient.h \
     nodstopp.h \
+    nodstopp_regel.h \
     datatypes.h \
     locpoint.h \
     rtcm3_simple.h \

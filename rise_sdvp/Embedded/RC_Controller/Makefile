@@ -200,8 +200,10 @@ CSRC = $(STARTUPSRC) \
        timer.c \
        wheelspeed.c \
        motor_control.c \
+       generator.c \
        steering_control.c \
        styr_position.c \
+       ap_geometri.c \
        nodstopp_di.c \
        lagesknapp_di.c \
        actions.c \
@@ -352,25 +354,25 @@ touch_conf_general:
 	touch ./conf_general.h
 
 vcc: override PROJECT = fw_vcc
-vcc: USE_OPT += -DMAIN_MODE=MAIN_MODE_vehicle -DUBLOX_EN=0
+vcc: USE_OPT += -DMAIN_MODE=MAIN_MODE_VEHICLE -DUBLOX_EN=0
 vcc: touch_conf_general build/fw_vcc.elf build/fw_vcc.bin	./upload_remote build/$(PROJECT).bin pi 192.168.200.105 22 pi_gpio
 
 
 rise_ubx: override PROJECT = fw_rise_ubx
-rise_ubx: USE_OPT += -DMAIN_MODE=MAIN_MODE_vehicle -DUBLOX_EN=1 -DBOARD_YAW_ROT=-90.0
+rise_ubx: USE_OPT += -DMAIN_MODE=MAIN_MODE_VEHICLE -DUBLOX_EN=1 -DBOARD_YAW_ROT=-90.0
 rise_ubx: touch_conf_general build/fw_rise_ubx.elf build/fw_rise_ubx.bin
 
 rise_f9: override PROJECT = fw_rise_f9
-rise_f9: USE_OPT += -DMAIN_MODE=MAIN_MODE_vehicle -DIS_F9_BOARD=1
+rise_f9: USE_OPT += -DMAIN_MODE=MAIN_MODE_VEHICLE -DIS_F9_BOARD=1
 rise_f9: touch_conf_general build/fw_rise_f9.elf build/fw_rise_f9.bin
 
 drangen: override PROJECT = fw_drangen
 drangen: BOARD_YAW_ROT ?= 180.0
-drangen: USE_OPT += -DMAIN_MODE=MAIN_MODE_vehicle -DUBLOX_EN=1 -DBOARD_YAW_ROT=$(BOARD_YAW_ROT) -DHAS_HYDRAULIC_DRIVE=0 -DSERVO_VESC_ID=36
+drangen: USE_OPT += -DMAIN_MODE=MAIN_MODE_VEHICLE -DUBLOX_EN=1 -DBOARD_YAW_ROT=$(BOARD_YAW_ROT) -DHAS_HYDRAULIC_DRIVE=0 -DSERVO_VESC_ID=36
 drangen: touch_conf_general build/fw_drangen.elf build/fw_drangen.bin
 
 mactrac: override PROJECT = fw_mactrac
-mactrac: USE_OPT += -DMAIN_MODE=MAIN_MODE_vehicle -DIS_MACTRAC
+mactrac: USE_OPT += -DMAIN_MODE=MAIN_MODE_VEHICLE -DIS_MACTRAC
 mactrac: touch_conf_general build/fw_mactrac.elf build/fw_mactrac.bin
 ifeq ($(BOARD),mp101)
 mactrac: BOARD_YAW_ROT ?= -90.0
@@ -379,7 +381,7 @@ endif
 
 robant: override PROJECT = fw_robant
 robant: BOARD_YAW_ROT ?= 180.0
-robant: USE_OPT += -DMAIN_MODE=MAIN_MODE_vehicle -DUBLOX_EN=1 -DBOARD_YAW_ROT=$(BOARD_YAW_ROT) -DHAS_HYDRAULIC_DRIVE=0 -DIS_ROBANT
+robant: USE_OPT += -DMAIN_MODE=MAIN_MODE_VEHICLE -DUBLOX_EN=1 -DBOARD_YAW_ROT=$(BOARD_YAW_ROT) -DHAS_HYDRAULIC_DRIVE=0 -DIS_ROBANT
 robant: touch_conf_general build/fw_robant.elf build/fw_robant.bin
 
 RULESPATH = $(CHIBIOS)/os/common/ports/ARMCMx/compilers/GCC

@@ -57,6 +57,7 @@
 #include "wheelspeed.h"
 // #include "watchdog.h"
 #include "actions.h"
+#include "generator.h"
 //event_source_t emergency_event;
 
 #define MS2ST(ms)   ((systime_t)((ms) * CH_CFG_ST_FREQUENCY / 1000))
@@ -128,6 +129,35 @@ static void rovmcu_board_init(void) {
 }
 #endif
 
+/*
+ * Styrkortets egen vakthund (IWDG), 31.5 (riskanalysen F3, åtgärd A4 2026-12-05).
+ * Startas sist i uppstarten och matas i huvudloopen nedan var 10:e ms. Hänger kortet
+ * (en tråd som aldrig släpper processorn, ett dödläge) startar IWDG om det efter ca 4 s
+ * (LSI 32 kHz / 64, 2000 steg; LSI varierar 17–47 kHz, alltså 2,7–7,5 s). Efter omstarten
+ * står allt still: VESC:arna stannar när CAN-kommandona uteblir, och nödstoppet på DI1
+ * börjar spärrat. Tiden är vald så att en EEPROM-sparning (sektorradering, högst ca 1 s)
+ * aldrig räcker. openocd startar om kortet före flashning (`program ... reset`), och en
+ * omstart stänger av IWDG; när en felsökare stoppat processorn står vakthunden också still.
+ */
+static void vakthund_starta(void) {
+	DBGMCU->APB1FZ |= DBGMCU_APB1_FZ_DBG_IWDG_STOP;
+	// Ordningen enligt referensmanualen: starta först (då startar LSI), lås sedan upp och
+	// skriv PR/RLR, vänta tills de tagit (SR = 0), ladda om. Under väntan gäller grundvärdena
+	// (ca 0,5 s), så väntan är begränsad och räknaren laddas om även om den tar slut.
+	IWDG->KR = 0xCCCC;	// starta (går inte att stänga av utan omstart)
+	IWDG->KR = 0x5555;	// lås upp PR och RLR
+	IWDG->PR = 4;		// /64
+	IWDG->RLR = 2000;
+	for (int i = 0; i < 100000 && IWDG->SR != 0; i++) {
+		IWDG->KR = 0xAAAA;	// håll grundperioden vid liv medan värdena tar
+	}
+	IWDG->KR = 0xAAAA;	// ladda räknaren med de nya värdena
+}
+
+static inline void vakthund_mata(void) {
+	IWDG->KR = 0xAAAA;
+}
+
 int main(void) {
 	halInit();
 	chSysInit();
@@ -162,6 +192,7 @@ int main(void) {
 
 	motor_control_init();
 	timeout_init();
+	generator_init();
 	log_init();
 	motor_sim_init();
 	commands_init();
@@ -200,8 +231,11 @@ int main(void) {
 	pos_start_imu();
 #endif
 
+	vakthund_starta();
+
 	for(;;) {
 		chThdSleepMilliseconds(10);
+		vakthund_mata();
 		packet_timerfunc();
 #ifdef ANGLE_SENSOR
 		adconv_update_angle();

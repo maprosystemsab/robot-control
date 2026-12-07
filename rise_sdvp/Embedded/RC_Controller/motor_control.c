@@ -21,6 +21,7 @@
 #include "hydraulic.h"
 #include "utils.h"
 #include "ch.h"
+#include "tid.h"
 #include "conf_general.h"
 #include "autopilot.h"
 #include "steering_control.h"
@@ -30,6 +31,7 @@
 #include "terminal.h"
 #include "styr_position.h"
 #include "pos.h"
+#include "generator.h"
 #include <stdio.h>
 #include <string.h>
 //#include "watchdog.h"
@@ -119,7 +121,14 @@ bool motor_test_spin(uint8_t vesc_id) {
 	return true;
 }
 
+static void diff_las_sparat(void);
+static void ap_las_sparat(void);
+// 30.33: motor_nodstopp rör CAN och autopiloten. Nödstoppstråden (DI1) startar före dem.
+static volatile bool m_init_klar = false;
+
 void motor_control_init(void) {
+	diff_las_sparat();
+	ap_las_sparat();
 	chBSemObjectInit(&m_test_spin_sem, true);
 	chThdCreateStatic(test_spin_thread_wa, sizeof(test_spin_thread_wa), NORMALPRIO,
 			test_spin_thread, NULL);
@@ -137,6 +146,7 @@ void motor_control_init(void) {
     m_steering_control_initialized = true;
 
     vandning_init();
+    m_init_klar = true;
 }
 
 // Common motor control functions
@@ -206,8 +216,10 @@ void motor_set_vesc_value(int id, float value,motor_control_mode mode)
 {
 	// Diagnostik, högst två gånger per sekund per VESC: CAN-felräknare och vad
 	// VESC:en själv rapporterar i sin CAN-status (duty, rpm, ström, ålder).
+	// 30.33 (granskningen L3): bara med `debug 46`; förut alltid, 2 gånger/s per VESC under
+	// all körning, vilket belastade terminalen och 4G.
 	static systime_t last_print[256];
-	if (id >= 0 && id < 256 && chVTTimeElapsedSinceX(last_print[id]) > MS2ST(500)) {
+	if (iDebug == 46 && id >= 0 && id < 256 && chVTTimeElapsedSinceX(last_print[id]) > MS2ST(500)) {
 		last_print[id] = chVTGetSystemTimeX();
 		uint32_t esr = comm_can_get_esr();
 		can_status_msg *st = comm_can_get_status_msg_id(id);
@@ -218,7 +230,7 @@ void motor_set_vesc_value(int id, float value,motor_control_mode mode)
 				st ? (int)(st->duty * 1000.0) : 0,
 				st ? (int)st->rpm : 0,
 				st ? (int)(st->current * 10.0) : 0,
-				st ? (int)ST2MS(chVTTimeElapsedSinceX(st->rx_time)) : -1);
+				st ? (int)tid_ms_sedan(st->rx_time) : -1);
 	}
 
  	comm_can_lock_vesc();
@@ -516,8 +528,28 @@ void motor_handle_route_end(void) {
     
     // Apply brake
     if (!main_config.vehicle.disable_motor) {
-        bldc_interface_set_current_brake(10.0);
+        motor_broms(10.0);
     }
+}
+
+/**
+ * Broms på drivmotorerna (ruttslut, heartbeat). 30.33 (granskningen M1/M2): förut skickades
+ * bromsen utan comm_can_lock_vesc till den VESC som senast valts (ofta en drivsida eller
+ * styrmotorn), så bara en sida bromsade och roboten girade. Nu till VESC_LEFT och
+ * VESC_RIGHT under lås. RobAnt (vinkelgivare, hydraulpumpar) bromsas inte så, där stoppar
+ * motor_nodstopp/motor_ap_stoppad sidorna.
+ */
+void motor_broms(float current) {
+#if !(defined(HAS_HYDRAULIC_DRIVE) && HAS_HYDRAULIC_DRIVE) && !defined(ANGLE_SENSOR) && defined(VESC_LEFT) && defined(VESC_RIGHT)
+	comm_can_lock_vesc();
+	comm_can_set_vesc_id(VESC_LEFT);
+	bldc_interface_set_current_brake(current);
+	comm_can_set_vesc_id(VESC_RIGHT);
+	bldc_interface_set_current_brake(current);
+	comm_can_unlock_vesc();
+#else
+	(void)current;
+#endif
 }
 
 // ---------------------------------------------------------------------------
@@ -589,6 +621,9 @@ static bool centrera_bakben(void) {
 }
 
 static void skicka_sidor(float vanster, float hoger) {
+	float tak = generator_effekt_faktor();	// elverket igång: mindre effekt
+	vanster *= tak;
+	hoger *= tak;
 	skicka_till(ACT_NR_FART_VANSTER, vanster);
 	skicka_till(ACT_NR_FART_HOGER, hoger);
 }
@@ -628,8 +663,12 @@ static float ramp_steg(float ut, float mal, float dt) {
 /** Ett steg av gasrampen (anropas var 20:e ms när ingen vändning pågår). */
 static void fart_ramp(float dt) {
 	float mv = m_fart_mal_v, mh = m_fart_mal_h;
-	if (ST2MS(chVTTimeElapsedSinceX(m_fart_mal_tid)) > FART_TIMEOUT_MS) {
+	// 30.33 (granskningen K1): ST2MS slog över var 429,5:e s, och då rampade sidorna i 0,5 s
+	// mot det senaste målet (t.ex. autopilotens sista duty) långt efter att det slutat
+	// gälla. Nu tid_ms_sedan, och målet nollas när det blivit gammalt.
+	if (tid_ms_sedan(m_fart_mal_tid) > FART_TIMEOUT_MS) {
 		mv = mh = 0.0f;
+		m_fart_mal_v = m_fart_mal_h = 0.0f;
 	}
 	if (m_ramp_upp <= 0.0f) {	// rampen avslagen: direkt
 		m_fart_ut_v = mv;
@@ -657,6 +696,19 @@ static void fart_ramp(float dt) {
 	}
 }
 
+static volatile bool m_nodstopp_beg = false;
+
+static void nollstall_korning(void) {
+	m_vand_aktiv = false;
+	m_vand_centrerar = false;
+	m_vand_mal = 0.0f;
+	m_vand_ut = 0.0f;
+	m_fart_mal_v = m_fart_mal_h = 0.0f;
+	m_fart_ut_v = m_fart_ut_h = 0.0f;
+	m_fart_senast = 0.0f;
+	m_fart_skickad_noll = true;
+}
+
 static THD_FUNCTION(vandning_thread, arg) {
 	(void)arg;
 	chRegSetThreadName("Vandning");
@@ -664,6 +716,17 @@ static THD_FUNCTION(vandning_thread, arg) {
 
 	for (;;) {
 		chThdSleepMilliseconds(20);
+
+		if (m_nodstopp_beg) {
+			// Nödstopp/heartbeat (motor_nodstopp): allt till noll i den här tråden också,
+			// så att ett varv som redan läst gamla värden inte lämnar sidorna igång.
+			m_nodstopp_beg = false;
+			nollstall_korning();
+			if (sidor_konfigurerade()) {
+				skicka_sidor(0.0f, 0.0f);
+			}
+			continue;
+		}
 
 		if (!m_vand_aktiv) {
 			if (sidor_konfigurerade()) {
@@ -677,7 +740,7 @@ static THD_FUNCTION(vandning_thread, arg) {
 		m_fart_skickad_noll = true;
 
 		float mal = m_vand_mal;
-		if (ST2MS(chVTTimeElapsedSinceX(m_vand_senast)) > VANDNING_TIMEOUT_MS) {
+		if (tid_ms_sedan(m_vand_senast) > VANDNING_TIMEOUT_MS) {
 			mal = 0.0f;
 			m_vand_mal = 0.0f;
 		}
@@ -692,7 +755,7 @@ static THD_FUNCTION(vandning_thread, arg) {
 			}
 			if (!kan_centrera || fabsf(frontangle) < VANDNING_RAKT_DEG) {
 				m_vand_centrerar = false; // raka (eller ingen givare): börja vända
-			} else if (ST2MS(chVTTimeElapsedSinceX(m_vand_start)) > VANDNING_CENTRERA_MS) {
+			} else if (tid_ms_sedan(m_vand_start) > VANDNING_CENTRERA_MS) {
 				commands_printf("Vandning: bakbenen blev inte raka (%.1f grader), avbryter", (double)frontangle);
 				m_vand_centrerar = false;
 				m_vand_aktiv = false;
@@ -735,6 +798,17 @@ static bool m_diff_pa = true;
 static float m_diff_hjulbas = 1.37f;   // m, fram- till bakaxel (RobAnt originalmått)
 static float m_diff_sparvidd = 1.25f;  // m, mellan vänster och höger hjul
 static float m_diff_gain = 0.0f;
+static bool m_diff_sparat = false;	// hjulbas/spårvidd från styrkortets minne (30.30)
+
+/** Hjulbas och spårvidd sparade med `diff hjulbas/sparvidd` (FMV .13: 1,75/1,31); annars standard ovan. */
+static void diff_las_sparat(void) {
+	float hb, sv;
+	if (conf_general_diff_matt(&hb, &sv)) {
+		m_diff_hjulbas = hb;
+		m_diff_sparvidd = sv;
+		m_diff_sparat = true;
+	}
+}
 
 /** Innersidans andel av yttersidans fart vid styrvinkeln (grader). 1 = rakt. */
 static float diff_innerandel(float vinkel_deg) {
@@ -779,7 +853,7 @@ static bool ap_styr_bakben(float steering_angle_rad) {
 	for (int i = 0; i < main_config.vehicle.actuators && i < 4; i++) {
 		ACTUATOR *a = &main_config.vehicle.actuator[i];
 		if (a->activity == ACT_NR_STYRNING && a->type == AT_VESCMOTOR) {
-			ok = styrpos_target_deg(a->motorid, deg) || ok;
+			ok = styrpos_ap_target_deg(a->motorid, deg) || ok;
 		}
 	}
 	if (!ok && chVTTimeElapsedSinceX(m_ap_varnat) > S2ST(5)) {
@@ -792,13 +866,42 @@ static bool ap_styr_bakben(float steering_angle_rad) {
 // Autopilotens fart på RobAnt: framkoppling (duty = fart / m_ap_ms_per_duty) plus
 // en långsam I-del på skillnaden mot hastighetsgivaren. Går ut som manuell gas
 // (skicka_fart): differential och gasramp med 20/21, annars direkt duty.
-static float m_ap_ms_per_duty = 1.27f;	// mk1: 0,7 duty -> ca 3,2 km/h
+static float m_ap_ms_per_duty = 1.27f;	// mk1: 0,7 duty -> ca 3,2 km/h. Sparas per maskin med `diff apfart` (31.3).
+static bool m_ap_fart_sparad = false;	// fartskalan kommer från styrkortets minne (31.3)
 static float m_ap_ki = 0.15f;			// duty per (m/s) och sekund
+
+/** Fartskalan sparad med `diff apfart` (FMV 1: 0,60, uppmätt 2/12); annars standardvärdet ovan. */
+static void ap_las_sparat(void) {
+	float x;
+	if (conf_general_diff_apfart(&x)) {
+		m_ap_ms_per_duty = x;
+		m_ap_fart_sparad = true;
+	}
+}
 static float m_ap_i = 0.0f;
 static systime_t m_ap_t = 0;
 
+/*
+ * 31.4: autopilotens duty till drivmotorerna när sidorna inte är inställda (ingen aktivitet 20/21).
+ * Drivmotorerna tas ur inställningarna: varje VESC med aktivitet 10 får samma duty (vilken som är
+ * vänster och höger vet vi inte utan 20/21, så differentialen är av). Ger antalet motorer.
+ * Förut gick dutyn alltid till de inbyggda numren VESC_LEFT/VESC_RIGHT (28/36): på FMV 1 (125/94)
+ * styrde autopiloten men hjulen stod still (3/12-2026).
+ */
+static int ap_duty_till_drivmotorer(float duty) {
+	int n = 0;
+	for (int i = 0; i < main_config.vehicle.actuators && i < 4; i++) {
+		ACTUATOR *a = &main_config.vehicle.actuator[i];
+		if (a->type == AT_VESCMOTOR && a->activity == ACT_NR_FART) {
+			motor_set_vesc_value(a->motorid, duty, MOTOR_CONTROL_DUTY);
+			n++;
+		}
+	}
+	return n;
+}
+
 static void ap_fart(float speed) {
-	float dt = ST2MS(chVTTimeElapsedSinceX(m_ap_t)) / 1000.0f;
+	float dt = tid_s_sedan(m_ap_t);
 	m_ap_t = chVTGetSystemTimeX();
 	if (dt > 0.2f) {
 		dt = 0.2f;
@@ -817,6 +920,10 @@ static void ap_fart(float speed) {
 		skicka_fart(duty);
 		return;
 	}
+	if (ap_duty_till_drivmotorer(duty * generator_effekt_faktor()) > 0) {
+		return;	// 31.4: maskinens egna drivmotorer (aktivitet 10)
+	}
+	// Kort helt utan inställda drivmotorer: de inbyggda numren, som förut.
 	float v = duty, h = duty;
 	if (m_diff_pa && styrpos_vinkel_giltig()) {
 		float inre = duty * diff_innerandel(frontangle);
@@ -826,9 +933,12 @@ static void ap_fart(float speed) {
 			v = inre;
 		}
 	}
-	motor_set_vesc_value(VESC_LEFT, v, MOTOR_CONTROL_DUTY);
-	motor_set_vesc_value(VESC_RIGHT, h, MOTOR_CONTROL_DUTY);
+	float tak = generator_effekt_faktor();
+	motor_set_vesc_value(VESC_LEFT, v * tak, MOTOR_CONTROL_DUTY);
+	motor_set_vesc_value(VESC_RIGHT, h * tak, MOTOR_CONTROL_DUTY);
 }
+#else
+static void ap_las_sparat(void) {}	// ingen vinkelgivare: ingen autopilotfart med duty
 #endif
 
 static void terminal_diff(int argc, const char **argv) {
@@ -840,10 +950,17 @@ static void terminal_diff(int argc, const char **argv) {
 		} else if (argc >= 3) {
 			float x = 0.0f;
 			if (sscanf(argv[2], "%f", &x) == 1) {
-				if (strcmp(argv[1], "hjulbas") == 0 && x > 0.2f && x < 5.0f) {
-					m_diff_hjulbas = x;
-				} else if (strcmp(argv[1], "sparvidd") == 0 && x > 0.2f && x < 5.0f) {
-					m_diff_sparvidd = x;
+				if ((strcmp(argv[1], "hjulbas") == 0 || strcmp(argv[1], "sparvidd") == 0) &&
+						x > 0.2f && x < 5.0f) {
+					if (strcmp(argv[1], "hjulbas") == 0) {
+						m_diff_hjulbas = x;
+					} else {
+						m_diff_sparvidd = x;
+					}
+					m_diff_sparat = conf_general_store_diff_matt(m_diff_hjulbas, m_diff_sparvidd);
+					if (!m_diff_sparat) {
+						commands_printf("Differential: kunde inte spara måtten i styrkortet (gäller till omstart).");
+					}
 				} else if (strcmp(argv[1], "gain") == 0 && x >= 0.0f && x <= 2.0f) {
 					m_diff_gain = x;
 				}
@@ -861,6 +978,10 @@ static void terminal_diff(int argc, const char **argv) {
 					m_ap_tecken = x > 0.0f ? 1.0f : -1.0f;
 				} else if (strcmp(argv[1], "apfart") == 0 && x > 0.1f && x < 20.0f) {
 					m_ap_ms_per_duty = x;
+					m_ap_fart_sparad = conf_general_store_diff_apfart(x);	// 31.3: sitter kvar efter omstart
+					if (!m_ap_fart_sparad) {
+						commands_printf("Autopilot: kunde inte spara fartskalan i styrkortet (gäller till omstart).");
+					}
 				} else if (strcmp(argv[1], "api") == 0 && x >= 0.0f && x < 5.0f) {
 					m_ap_ki = x;
 				}
@@ -869,18 +990,20 @@ static void terminal_diff(int argc, const char **argv) {
 		}
 	}
 	commands_printf("Differential: %s, hjulbas %.2f m, spårvidd %.2f m, gain %.2f. "
-			"Innersidan vid 10° %.0f %%, 20° %.0f %%, 30° %.0f %%. Givare %s. Nollställs vid omstart.",
+			"Innersidan vid 10° %.0f %%, 20° %.0f %%, 30° %.0f %%. Givare %s. Mått %s, övrigt nollställs vid omstart.",
 			m_diff_pa ? "PÅ" : "AV", (double)m_diff_hjulbas, (double)m_diff_sparvidd, (double)m_diff_gain,
 			(double)(100.0f * diff_innerandel(10.0f)), (double)(100.0f * diff_innerandel(20.0f)),
 			(double)(100.0f * diff_innerandel(30.0f)),
-			styrpos_vinkel_giltig() ? "OK" : "saknas/okalibrerad: samma fart båda sidor");
+			styrpos_vinkel_giltig() ? "OK" : "saknas/okalibrerad: samma fart båda sidor",
+			m_diff_sparat ? "sparade i styrkortet" : "standard (sätt med diff hjulbas/sparvidd, sparas)");
 	commands_printf("Gasramp: %.2f duty/s upp, %.2f duty/s ned (diff ramp UPP [NED], 0 = av). Nu V %.2f H %.2f.",
 			(double)m_ramp_upp, (double)m_ramp_ned, (double)m_fart_ut_v, (double)m_fart_ut_h);
 #ifdef ANGLE_SENSOR
 	commands_printf("Autopilot: styr bakbenen med vinkelgivaren, tecken %+.0f (diff aptecken 1/-1), %s. "
-			"Fart med duty: %.2f m/s per duty (diff apfart X), I %.2f (diff api X), mätt fart %.2f m/s.",
+			"Fart med duty: %.2f m/s per duty (diff apfart X, %s), I %.2f (diff api X), mätt fart %.2f m/s.",
 			(double)m_ap_tecken, m_ap_kan_styra ? "kan styra" : "KAN INTE STYRA (står still)",
-			(double)m_ap_ms_per_duty, (double)m_ap_ki, (double)pos_get_speed());
+			(double)m_ap_ms_per_duty, m_ap_fart_sparad ? "sparad i styrkortet" : "standard, sparas när den sätts",
+			(double)m_ap_ki, (double)pos_get_speed());
 #endif
 }
 
@@ -915,7 +1038,7 @@ bool motor_rc_adv(uint8_t activity, float value) {
 
 	case ACT_NR_VANDNING: {
 		utils_truncate_number(&value, -1.0f, 1.0f);
-		bool fart_nyss = ST2MS(chVTTimeElapsedSinceX(m_fart_tid)) < 500;
+		bool fart_nyss = tid_ms_sedan(m_fart_tid) < 500;
 		if (value != 0.0f && fart_nyss && fabsf(m_fart_senast) >= VANDNING_FART_DOD) {
 			commands_printf("Vandning: ignoreras, slapp gasen forst");
 			return true;
@@ -936,6 +1059,81 @@ bool motor_rc_adv(uint8_t activity, float value) {
 	default:
 		return false;
 	}
+}
+
+/*
+ * 30.33 (granskningen H2/M2): stoppa allt direkt. Nödstopp (DI1, CMD_EMERGENCY_STOP från
+ * Car_Client) och heartbeat. Förut gick nödstoppet via motor_rc_adv(fart 0), som ignoreras
+ * under bandvagnsvändning (vändningen fortsatte 0,3 s och rampade ned 0,7 s), och
+ * styrmotorn körde vidare mot målet i upp till 3 s.
+ *  - autopiloten av,
+ *  - vändning avbruten, fartmål och ramp noll, duty 0 till drivsidorna utan ramp,
+ *  - styrmotorn stilla (vinkelstyrningen väntar på ett nytt styrkommando),
+ *  - MacTrac: gas i neutralt och armarna stilla (motor_stop).
+ * Låser inget: nästa körkommando gäller som vanligt (spärren ligger i Car_Client/DI1).
+ */
+void motor_nodstopp(void) {
+	if (!m_init_klar) {
+		return;	// strax efter start: inget kör än, nödstoppet upprepas var 200:e ms
+	}
+	autopilot_set_active(false);
+	nollstall_korning();
+	m_nodstopp_beg = true;
+#ifdef ANGLE_SENSOR
+	m_ap_i = 0.0f;
+#endif
+	for (int i = 0; i < main_config.vehicle.actuators && i < 4; i++) {
+		ACTUATOR *a = &main_config.vehicle.actuator[i];
+		if (a->type != AT_VESCMOTOR) {
+			continue;
+		}
+		if (a->activity == ACT_NR_FART || a->activity == ACT_NR_FART_VANSTER ||
+				a->activity == ACT_NR_FART_HOGER || a->activity == ACT_NR_STYRNING) {
+			motor_set_vesc_value(a->motorid, 0.0f, a->mode);
+		}
+	}
+#if defined(ANGLE_SENSOR) && defined(VESC_LEFT) && defined(VESC_RIGHT)
+	if (!sidor_konfigurerade() && ap_duty_till_drivmotorer(0.0f) == 0) {
+		// Inga inställda drivmotorer: autopiloten kör då VESC_LEFT/RIGHT direkt (ap_fart)
+		motor_set_vesc_value(VESC_LEFT, 0.0f, MOTOR_CONTROL_DUTY);
+		motor_set_vesc_value(VESC_RIGHT, 0.0f, MOTOR_CONTROL_DUTY);
+	}
+#endif
+	styrpos_nodstopp();
+	motor_stop();
+}
+
+/*
+ * 30.33 (granskningen K1/M1/L4): autopiloten slutar (av eller ruttslut). Fartmålet nollas
+ * (sidorna rampar ned direkt i stället för efter 0,5 s timeout) och fartens I-del nollas,
+ * så att nästa start inte får en gammal I-del.
+ */
+void motor_ap_stoppad(void) {
+#ifdef ANGLE_SENSOR
+	m_ap_i = 0.0f;
+	if (sidor_konfigurerade()) {
+		skicka_fart(0.0f);
+	}
+	else if (ap_duty_till_drivmotorer(0.0f) > 0) {
+		// 31.4: maskinens egna drivmotorer (aktivitet 10) nollade
+	}
+#if defined(VESC_LEFT) && defined(VESC_RIGHT)
+	else {
+		motor_set_vesc_value(VESC_LEFT, 0.0f, MOTOR_CONTROL_DUTY);
+		motor_set_vesc_value(VESC_RIGHT, 0.0f, MOTOR_CONTROL_DUTY);
+	}
+#endif
+#else
+	if (sidor_konfigurerade()) {
+		skicka_fart(0.0f);
+	}
+#endif
+}
+
+/** Kör något just nu (gas, ramp eller vändning)? För heartbeat-utskriften. */
+bool motor_kor(void) {
+	return m_vand_aktiv || m_fart_mal_v != 0.0f || m_fart_mal_h != 0.0f ||
+			m_fart_ut_v != 0.0f || m_fart_ut_h != 0.0f;
 }
 
 static void terminal_vandning(int argc, const char **argv) {
@@ -970,7 +1168,7 @@ static void vandning_init(void) {
 	terminal_register_command_callback(
 			"diff",
 			"Elektronisk differential (RobAnt): innersidan saktar in i svang.\n"
-			"  pa|av, hjulbas X, sparvidd X (meter), gain X (0 = ren geometri),\n"
+			"  pa|av, hjulbas X, sparvidd X (meter, sparas i styrkortet), gain X (0 = ren geometri),\n"
 			"  aptecken 1|-1 (autopilotens svangriktning), ramp UPP [NED] (duty/s, 0 = av)",
 			"[pa|av|hjulbas X|sparvidd X|gain X|aptecken 1|-1|ramp UPP [NED]]",
 			terminal_diff);

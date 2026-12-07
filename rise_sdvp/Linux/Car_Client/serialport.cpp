@@ -113,6 +113,9 @@ int SerialPort::openPort(
     struct termios options;
     if (0 != tcgetattr(mFd, &options)) {
         qCritical() << "Reading serial port options failed.";
+        // Granskningen 2026-11-24, M-C1: förut stod porten kvar som "öppen" för alltid
+        // (mIsOpen = true) och återanslutningen försökte aldrig igen.
+        closePort();
         return -2;
     }
 
@@ -174,6 +177,9 @@ int SerialPort::openPort(
         return -7;
     }
 
+    // Granskningen L-C8: lästråden kan fortfarande hålla på att avsluta sig efter ett
+    // läsfel; start() på en tråd som kör gör ingenting och då läses porten aldrig.
+    wait();
     mAbort = false;
     start(LowPriority);
     return 0;
@@ -528,7 +534,15 @@ int SerialPort::writeData(const char *data, int length, bool block)
 
     if (block) {
         int timeouts = 0;
+        int fel = 0;	// fel i rad från pselect/write
         while (length) {
+            // Granskningen 2026-11-24, M-C1: en port som gett EIO (USB borta, kortet
+            // omstartat) gav en evig loop här och hela Car_Client stod, även nödstoppet.
+            if (fel >= 3) {
+                qCritical() << "Serial port write keeps failing, closing port (reconnect follows)";
+                felStang();
+                return -4;
+            }
             FD_ZERO(&set); /* clear the set */
             FD_SET(mFd, &set); /* add our file descriptor to the set */
             timeout.tv_sec = 0;
@@ -536,8 +550,8 @@ int SerialPort::writeData(const char *data, int length, bool block)
             res = pselect(mFd + 1, NULL, &set, NULL, &timeout, NULL);
 
             if(res < 0) {
-                qCritical().nospace() << "PSelect failed in writeData (" << res << "), ignoring";
-                //return res;
+                qCritical().nospace() << "PSelect failed in writeData (" << res << ")";
+                fel++;
             } else if(res == 0) {
                 // Timeout
                 timeouts++;
@@ -552,9 +566,12 @@ int SerialPort::writeData(const char *data, int length, bool block)
                 if (res >= 0) {
                     length -= res;
                     written += res;
+                    fel = 0;
+                } else if (errno == EAGAIN || errno == EINTR) {
+                    // försök igen
                 } else {
-                    qCritical().nospace() << "Writing to serial port failed (" << res << "), ignoring";
-                    //return res;
+                    qCritical().nospace() << "Writing to serial port failed (" << strerror(errno) << ")";
+                    fel++;
                 }
             }
 
@@ -567,6 +584,14 @@ int SerialPort::writeData(const char *data, int length, bool block)
     } else {
         return write(mFd, data, length);
     }
+}
+
+// Porten fungerar inte längre: stäng den så att återanslutningen (carclient.cpp,
+// var 2:a sekund) öppnar den igen, och tala om det.
+void SerialPort::felStang()
+{
+    closePort();
+    Q_EMIT serial_port_error(-1);
 }
 
 int SerialPort::writeData(const QByteArray &data, bool block)

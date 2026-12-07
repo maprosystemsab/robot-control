@@ -27,6 +27,7 @@
 #endif
 
 #include "ch.h"
+#include "tid.h"
 #include "hal.h"
 #include "conf_general.h"
 #include "commands.h"
@@ -104,7 +105,7 @@ static THD_FUNCTION(lagesknapp_thread, arg) {
 		}
 
 		// Lampan: 0 av, 1 på, 2 blink 4 Hz; utan kommando på 5 s långsam blink 0,5 Hz.
-		const uint32_t ms = ST2MS(nu);
+		const uint32_t ms = tid_st_till_ms(nu);	// 30.33: ST2MS slog över var 429,5:e s
 		bool tand;
 		if (chVTTimeElapsedSinceX(m_lampa_senast) > MS2ST(LAMPA_TIMEOUT_MS)) {
 			tand = (ms % 2000) < 1000;

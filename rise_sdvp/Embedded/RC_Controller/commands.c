@@ -16,9 +16,11 @@
  */
 
 #include "commands.h"
+#include "generator.h"
 #include "nodstopp_di.h"
 #include "lagesknapp_di.h"
 #include "ch.h"
+#include "tid.h"
 #include "hal.h"
 #include "packet.h"
 #include "pos.h"
@@ -34,6 +36,7 @@
 #include "autopilot.h"
 #include "comm_usb.h"
 #include "timeout.h"
+#include "hjartslag.h"
 #include "log.h"
 #include "ublox.h"
 #include "adconv.h"
@@ -152,7 +155,7 @@ void commands_init(void) {
 	rtcm3_set_rx_callback_1005_1006(rtcm_base_rx, &m_rtcm_state); // Set base station position callback
 
 	// Suppress unused variable warning in non-vehicle modes
-#if MAIN_MODE != MAIN_MODE_vehicle
+#if MAIN_MODE != MAIN_MODE_VEHICLE
 	(void)stop_forward;
 #endif
 
@@ -276,6 +279,13 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 		}
 #endif
 
+		// 30.33 (granskningen K4): bara förarens kommandon nollställer heartbeat, se
+		// hjartslag.h. Förut gjorde ca 30 kommandon det, även Car_Clients terminalkommando
+		// var 2:a sekund och tillståndsfrågor, så heartbeat slog aldrig till vid länkbortfall.
+		if (hjartslag_nollstaller((uint8_t)packet_id)) {
+			timeout_reset();
+		}
+
 		// If packet was addressed to ID_VEHICLE_CLIENT, respond with that ID
 		if (id == ID_VEHICLE_CLIENT) {
 			id_ret = ID_VEHICLE_CLIENT;
@@ -289,7 +299,6 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 		// Executes a terminal command string. Used for sending text commands to the system.
 		// Data format: Null-terminated string
 		case CMD_TERMINAL_CMD: {
-			timeout_reset(); // Reset the system timeout (prevents watchdog reset)
 			commands_set_send_func(func); // Register send function for any responses
 
 			data[len] = '\0'; // Null-terminate the command string
@@ -299,10 +308,17 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 		// ==================== Vehicle commands ==================== //
 
 		// Heartbeat command (CMD_HEARTBEAT = 89)
-		// Currently commented out. Would signal heartbeat to watchdog.
-/*		case CMD_HEARTBEAT:
-            chEvtBroadcast(&heartbeat_event); // Signal heartbeat to watchdog
-	        break;*/
+		// 30.33: RControlStation skickar CMD_HEARTBEAT var 300:e ms. Nollställer heartbeat
+		// (ovan, hjartslag.h) och gör inget mer; inget svar.
+		case CMD_HEARTBEAT:
+			break;
+
+		// 30.33 (granskningen H2): stoppa allt direkt: autopiloten av, bandvagnsvändningen
+		// avbruten, drivsidorna duty 0 utan ramp och styrmotorn stilla. Car_Client skickar det
+		// vid nödstopp och när länken till RCS tappas. Låser inget; inget svar.
+		case CMD_EMERGENCY_STOP:
+			motor_nodstopp();
+			break;
 		
 		// Arduino status (CMD_ARDUINO_STATUS)
 		// Reports the connection status of an Arduino device.
@@ -366,7 +382,6 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 
 		case CMD_SET_POS:
 		case CMD_SET_POS_ACK: {
-			timeout_reset();
 
 			float x, y, angle;
 			int32_t ind = 0;
@@ -387,7 +402,6 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 		} break;
 
 		case CMD_SET_ENU_REF: {
-			timeout_reset();
 			commands_set_send_func(func);
 
 			int32_t ind = 0;
@@ -405,7 +419,6 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 		} break;
 
 		case CMD_GET_ENU_REF: {
-			timeout_reset();
 			commands_set_send_func(func);
 
 			double llh[3];
@@ -417,11 +430,13 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 			buffer_append_double64(m_send_buffer, llh[0], D(1e16), &send_index);
 			buffer_append_double64(m_send_buffer, llh[1], D(1e16), &send_index);
 			buffer_append_float32(m_send_buffer, llh[2], 1e3, &send_index);
+			// 30.33: 1 = nollpunkten satt sedan start (RCS eller basstationen), 0 = bara den
+			// inbyggda startnollpunkten. Äldre läsare bryr sig inte om byten.
+			m_send_buffer[send_index++] = pos_enu_ref_satt() ? 1 : 0;
 			commands_send_packet(m_send_buffer, send_index);
 		} break;
 
 		case CMD_AP_ADD_POINTS: {
-			timeout_reset();
 			commands_set_send_func(func);
 
 			int32_t ind = 0;
@@ -443,6 +458,13 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 				}
 			}
 
+			// 30.33 (granskningen H4): rutten full: inget kvitto, så att uppladdningen i
+			// RCS misslyckas i stället för att rutten tyst blir fel.
+			if (autopilot_route_full()) {
+				commands_printf("Rutten ar full (hogst %d punkter): punkterna togs inte emot", AP_ROUTE_SIZE - 1);
+				break;
+			}
+
 			// Send ack
 			int32_t send_index = 0;
 			m_send_buffer[send_index++] = id_ret;
@@ -451,7 +473,6 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 		} break;
 
 		case CMD_AP_REMOVE_LAST_POINT: {
-			timeout_reset();
 			commands_set_send_func(func);
 
 			autopilot_remove_last_point();
@@ -464,7 +485,6 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 		} break;
 
 		case CMD_AP_CLEAR_POINTS: {
-			timeout_reset();
 			commands_set_send_func(func);
 
 			autopilot_clear_route();
@@ -506,7 +526,6 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 		} break;
 
 		case CMD_AP_SET_ACTIVE: {
-			timeout_reset();
 			commands_set_send_func(func);
 
 			autopilot_set_active(data[0]);
@@ -531,7 +550,6 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 
 
 		case CMD_AP_REPLACE_ROUTE: {
-			timeout_reset();
 			commands_set_send_func(func);
 
 			int32_t ind = 0;
@@ -553,6 +571,12 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 				}
 			}
 
+			// 30.33 (granskningen H4): rutten full: inget kvitto.
+			if (autopilot_route_full()) {
+				commands_printf("Rutten ar full (hogst %d punkter): punkterna togs inte emot", AP_ROUTE_SIZE - 1);
+				break;
+			}
+
 			// Send ack
 			int32_t send_index = 0;
 			m_send_buffer[send_index++] = id_ret;
@@ -561,7 +585,6 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 		} break;
 
 		case CMD_AP_SYNC_POINT: {
-			timeout_reset();
 			commands_set_send_func(func);
 
 			int32_t ind = 0;
@@ -632,7 +655,6 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 
 		case CMD_SET_YAW_OFFSET:
 		case CMD_SET_YAW_OFFSET_ACK: {
-			timeout_reset();
 
 			float angle;
 			int32_t ind = 0;
@@ -650,7 +672,6 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 		} break;
 
 		case CMD_SET_MS_TODAY: {
-			timeout_reset();
 
 			int32_t time;
 			int32_t ind = 0;
@@ -694,7 +715,6 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 		} break;
 
 		case CMD_SET_MAIN_CONFIG: {
-			timeout_reset();
 			commands_set_send_func(func);
 
 			// Stoppa maskinen innan inställningarna ändras och sparas: sparningen i
@@ -880,7 +900,6 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 
 		case CMD_GET_MAIN_CONFIG:
 		case CMD_GET_MAIN_CONFIG_DEFAULT: {
-			timeout_reset();
 			commands_set_send_func(func);
 
 			MAIN_CONFIG main_cfg_tmp;
@@ -1070,7 +1089,6 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 
 		// ==================== vehicle commands ==================== //
 		case CMD_GET_STATE: {
-			timeout_reset();
 
 			POS_STATE pos, pos_uwb;
 			mc_values mcval;
@@ -1120,11 +1138,22 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 				buffer_append_float32(m_send_buffer, pos.py, 1e4, &send_index); // 60
 			}
 			buffer_append_float32(m_send_buffer, pos.speed, 1e6, &send_index); // 64
-			#ifdef USE_ADCONV_FOR_VIN
-			buffer_append_float32(m_send_buffer, adconv_get_vin(), 1e6, &send_index); // 68
+			{
+				// 30.31: elverkets Maxim+ mäter batteriet exakt och sitter kvar även när
+				// drivnings-VESC:arna är urkopplade (FMV .13 visade 8,1 V). Utan elverk som
+				// förut: styrkortets ADC eller drivnings-VESC:n beroende på bygget.
+				float vin = 0.0f;
+				if (!generator_vin(&vin)) {
+			#if defined(USE_ADCONV_FOR_VIN) && defined(DRANGEN_NY)
+					vin = mcval.v_in > 1.0f ? mcval.v_in : adconv_get_vin();
+			#elif defined(USE_ADCONV_FOR_VIN)
+					vin = adconv_get_vin();
 			#else
-			buffer_append_float32(m_send_buffer, mcval.v_in, 1e6, &send_index); // 68
+					vin = mcval.v_in;
 			#endif
+				}
+				buffer_append_float32(m_send_buffer, vin, 1e6, &send_index); // 68
+			}
 //			buffer_append_float32(m_send_buffer, debugvalue, 1e6, &send_index); // 111
 
 			buffer_append_float32(m_send_buffer, mcval.temp_mos, 1e6, &send_index); // 72
@@ -1187,7 +1216,7 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 					continue; // oanvänd plats (id = -1)
 				}
 
-				uint32_t age_ms = ST2MS(chVTTimeElapsedSinceX(msg->rx_time));
+				uint32_t age_ms = tid_ms_sedan(msg->rx_time);
 				if (age_ms > 65535) {
 					age_ms = 65535;
 				}
@@ -1246,6 +1275,25 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 			commands_send_packet(m_send_buffer, send_index);
 		} break;
 
+		case CMD_GENERATOR: {
+			// [op u8: 0 status, 1 start, 2 stopp/kvittera, 3 auto på, 4 auto av, 5 nödstopp, 6 hoppa över uppvärmningen]
+			// Svar: generator_status_paket. Ingen timeout_reset(): inget körkommando.
+			commands_set_send_func(func);
+			if (len >= 1) {
+				switch (data[0]) {
+				case 1: generator_start(); break;
+				case 2: generator_stopp(); break;
+				case 3: generator_auto(true); break;
+				case 4: generator_auto(false); break;
+				case 5: generator_nodstopp(); break;	// Car_Clients nödstopp
+				case 6: generator_hoppa_uppvarmning(); break;	// 30.31
+				default: break;
+				}
+			}
+			int n = generator_status_paket(m_send_buffer, id_ret);
+			commands_send_packet(m_send_buffer, n);
+		} break;
+
 		case CMD_SET_AUTOCENTRERING: {
 			// [på u8] -> sparas i styrkortet. Svar som CMD_GET_VINKEL (nya läget).
 			// Ingen timeout_reset(): det är inget körkommando.
@@ -1292,7 +1340,6 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 		} break;
 
 		case CMD_VESC_FWD:
-			timeout_reset();
 			commands_set_send_func(func);
 
 			bldc_interface_set_forward_func(commands_forward_vesc_packet);
@@ -1301,7 +1348,6 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 			break;
 
 		case CMD_RC_CONTROL: {
-			timeout_reset();
 
 			RC_MODE mode;
 			float throttle, steering;
@@ -1326,6 +1372,14 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 			// 30 s: RCS skickar ADV bara när spaken rör sig (och upprepar värden ≠ 0),
 			// så efter att spaken släppts kommer inga ADV på ett tag.
 			if (m_adv_senast != 0 && chVTTimeElapsedSinceX(m_adv_senast) < S2ST(30)) {
+				// 30.33 (granskningen M6): RCS Stopp-knappen (broms) går alltid igenom som
+				// stopp: gas och vändning noll. Förut nådde den bara autopiloten inom 30 s
+				// efter spakkörning, och sidorna stannade först av timeouten och rampen.
+				// Gas 0 räknas inte: den skickas hela tiden parallellt med dosan.
+				if (mode == RC_MODE_CURRENT_BRAKE) {
+					motor_rc_adv(ACT_NR_FART, 0.0);
+					motor_rc_adv(ACT_NR_VANDNING, 0.0);
+				}
 				break;
 			}
 #endif
@@ -1349,7 +1403,6 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 		};
 			break;
 		case CMD_RC_CONTROL_ADV: {
-			timeout_reset();
 			m_adv_senast = chVTGetSystemTimeX();
 			uint32_t activity;
 			float magnitude;
@@ -1378,7 +1431,9 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 			// Get actuators with the specified activity
 			int actuator_count = 0;
 			ACTUATOR* actuators = motor_get_actuators_by_activity(activity, &actuator_count);
-			commands_printf("Activity %d -> %d actuator(s)", activity, actuator_count);
+			if (iDebug == 45) {	// 30.33: förut vid varje kommando (granskningen L3)
+				commands_printf("Activity %d -> %d actuator(s)", activity, actuator_count);
+			}
 
 			if (actuators != NULL) {
 				// Process each actuator that matches the activity
@@ -1411,7 +1466,6 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 			break;
 
 		case CMD_SET_SERVO_DIRECT: {
-			timeout_reset();
 	//		if ((io_board_as5047_angle>-30) && (io_board_as5047_angle<30))
 	//		{
 
@@ -1423,7 +1477,6 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 
 		// Sensor control commands
 		case CMD_GET_SENSOR_VALUE: {
-			timeout_reset();
 			commands_set_send_func(func);
 
 			int32_t ind = 0;
@@ -1440,7 +1493,6 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 		} break;
 
 		case CMD_GET_SENSOR_BY_ACTIVITY: {
-			timeout_reset();
 			commands_set_send_func(func);
 
 			int32_t ind = 0;
@@ -1456,7 +1508,6 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 		} break;
 
 		case CMD_SET_SENSOR_CONFIG: {
-			timeout_reset();
 			commands_set_send_func(func);
 
 			int32_t ind = 0;
@@ -1480,7 +1531,6 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 		} break;
 
 		case CMD_GET_SENSOR_CONFIG: {
-			timeout_reset();
 			commands_set_send_func(func);
 
 			MAIN_CONFIG conf;
@@ -1503,7 +1553,6 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 
 		// State control commands
 		case CMD_SET_STATE_CONTROL: {
-			timeout_reset();
 			commands_set_send_func(func);
 
 			int32_t ind = 0;
@@ -1532,7 +1581,6 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 		} break;
 
 		case CMD_GET_STATE_CONTROL: {
-			timeout_reset();
 			commands_set_send_func(func);
 
 			int32_t ind = 0;
@@ -1562,7 +1610,6 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 		} break;
 
 		case CMD_STATE_CONTROL_ENABLE: {
-			timeout_reset();
 			commands_set_send_func(func);
 
 			int32_t ind = 0;
@@ -1578,7 +1625,6 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 		} break;
 
 		case CMD_STATE_CONTROL_TARGET: {
-			timeout_reset();
 			commands_set_send_func(func);
 
 			int32_t ind = 0;
@@ -1595,7 +1641,6 @@ void commands_process_packet(unsigned char *data, unsigned int len,
 
 		// Test command
 		case CMD_TEST_SENSOR_STATE: {
-			timeout_reset();
 			commands_set_send_func(func);
 
 			test_sensor_state_control_init();
@@ -1727,9 +1772,34 @@ static void rtcm_rx(uint8_t *data, int len, int type) {
 #endif
 }
 
+/*
+ * 30.33 (granskningen K2): basstationens position blir nollpunkt bara om ingen nollpunkt
+ * satts sedan start (av RCS eller en tidigare basposition). Förut flyttades nollpunkten
+ * vid varje RTCM 1005/1006, och med Swepos VRS skapas en ny virtuell bas vid varje ny
+ * NTRIP-anslutning (t.ex. efter ett 4G-avbrott): då flyttades hela rutten lika långt.
+ * Flyttar basen sig mer än RTCM_BAS_VARNA_M mellan två meddelanden skrivs en varning.
+ */
+#define RTCM_BAS_VARNA_M	1.0
 static void rtcm_base_rx(rtcm_ref_sta_pos_t *pos) {
-	if (main_config.gps_use_rtcm_base_as_enu_ref) {
+	static bool har_forra = false;
+	static double fx = 0.0, fy = 0.0, fz = 0.0;
+	double x, y, z;
+	utils_llh_to_xyz(pos->lat, pos->lon, pos->height, &x, &y, &z);
+	const double d = sqrt((x - fx) * (x - fx) + (y - fy) * (y - fy) + (z - fz) * (z - fz));
+	const bool flyttad = har_forra && d > (double)RTCM_BAS_VARNA_M;
+	har_forra = true;
+	fx = x;
+	fy = y;
+	fz = z;
+
+	if (!main_config.gps_use_rtcm_base_as_enu_ref) {
+		return;
+	}
+	if (!pos_enu_ref_satt()) {
 		pos_set_enu_ref(pos->lat, pos->lon, pos->height);
+		commands_printf("ENU-nollpunkt fran basstationen: %.7f %.7f", pos->lat, pos->lon);
+	} else if (flyttad) {
+		commands_printf("Basstationen flyttade sig %.1f m (VRS?): ENU-nollpunkten flyttas inte", d);
 	}
 }
 

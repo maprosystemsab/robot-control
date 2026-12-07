@@ -132,6 +132,9 @@ public slots:
 
     // Nödstopp: NC-brytare på GPIO<gpio> (se nodstopp.h). Av om den inte anropas.
     void enableNodstopp(int gpio);
+    // Körkommandon över UDP (riskanalysen F11, åtgärd A5): av som standard. UDP räknas inte
+    // som "ansluten", så en andra styrkälla kunde köra samtidigt som den anslutna föraren.
+    void setUdpStyrning(bool pa) { mUdpStyrning = pa; }
 
 
 private slots:
@@ -142,6 +145,7 @@ private slots:
     void lageknappLampaTick();
     void kursTick();
     void hinderTick();
+    void lankTick();
 //    QString processCommand(QByteArray &data);
 
 private:
@@ -181,6 +185,12 @@ private:
     // stoppkommando från föraren) eller "fel" (pinnen går inte att läsa = nödstopp).
     enum NodstoppLage { NS_AV, NS_OK, NS_INTRYCKT, NS_SPARRAD, NS_FEL };
     NodstoppGpio *mNodstopp = nullptr;
+    bool mUdpStyrning = false;
+    // Stoppad från stoppkanalen (en dator som inte styr tryckte STOPP), väntar på ÅTERSTÄLL.
+    bool mAnnanStoppat = false;
+    // Firmwarens senaste nödstoppsläge (paket 143 från kortet, DI1) och när det kom.
+    quint8 mKortetsNs = 0;
+    QElapsedTimer mKortetsNsTid;
     QTimer *mNodstoppTimer = nullptr;
     NodstoppLage mNsLage = NS_AV;
     int mNsBrutenIRad = 0;
@@ -189,6 +199,7 @@ private:
     QElapsedTimer mNsApSkickat;     // senaste "autopilot av" till kortet
     QElapsedTimer mNsFilSkriven;
     bool nodstoppSparrar(const QByteArray &data);
+    bool annanStoppSparrar(const QByteArray &data);
     void nodstoppSattLage(NodstoppLage lage, const QString &text);
     void nodstoppSkrivFil();
     void nodstoppSkickaLage();
@@ -203,6 +214,16 @@ private:
     // [255][146][yaw*1e6][noggrannhet*1e6] fem gånger per sekund. Utan filen händer inget.
     QTimer *mKursTimer = nullptr;
 
+    // Länkvakt mot RControlStation (se lankTick i carclient.cpp).
+    QTimer *mLankTimer = nullptr;
+    QElapsedTimer mRcsSenast;      // senaste paket över TCP från RCS
+    bool mRcsHarSkickat = false;   // RCS har skickat något sedan anslutningen
+    bool mLankStoppad = false;     // stopp skickat, väntar på trafik igen
+    void lankStopp(const QString &orsak);
+    int mSetIdKvar = 0;            // set_id_quiet kvar att skicka efter serieanslutning
+    QString mLogDir;
+    void loggRotera();
+
     // Hinderstopp med lidarn i RCS-läget (MP101 med Livox, autorobot lidarenhet skriver
     // /run/lidar: "<fram_m> <bak_m> <paus> <sikt> <unix-s>"). Påslaget när
     // /etc/robotd/lidarstopp finns (innehåll = stoppavstånd i m, standard 2,0). Ser lidarn
@@ -215,6 +236,8 @@ private:
     bool mHinderPa = false;
     bool mHinder = false;          // gasen framåt helt spärrad
     double mHinderFaktor = 1.0;    // 0..1, gasen framåt multipliceras med den
+    double mHinderAvstFaktor = 1.0; // som ovan men utan gräsläget: spärrar autopilotstart
+    QString mHinderOrsak;          // varför (till föraren när autopilotstarten spärras)
     double mHinderStoppM = 2.0;    // autopiloten av
     bool mApOnskad = false;        // senaste kommandot från RCS/robotd: autopiloten på
     bool mApVantar = false;        // lidarn håller autopiloten stilla, startas igen vid fritt

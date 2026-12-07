@@ -37,6 +37,7 @@
 #include "bldc_interface.h"
 #include "adconv.h"
 #include "utils.h"
+#include "styr_logik.h"
 #include "ch.h"
 #include <math.h>
 #include <string.h>
@@ -74,6 +75,18 @@ static float m_min_duty = 0.08;		// minsta duty som rubbar styrningen
 static float m_deadband_deg = ANGLE_SENSOR_MAX_DEG * 0.04;
 static float m_restart_deg = ANGLE_SENSOR_MAX_DEG * 0.10;
 static volatile bool m_settled = false;	// står på målet; vänta på ny spak eller stort fel
+// 30.33 (granskningen H1, styr_logik.h): målet när styrningen ställde sig; ett nytt mål
+// släpper läget när det skiljer mer än STYRPOS_SLAPP_DEG från detta (förut från föregående
+// mål, vilket autopilotens små steg aldrig gjorde). Autopiloten har eget, mindre dödband:
+// glapp i styrslingan gav vingel (simulerat 12,7 -> 4,8 cm topp-topp).
+static float m_settle_target = 0.0;
+#define STYRPOS_SLAPP_DEG		0.5		// spaken
+#define STYRPOS_AP_SLAPP_DEG	0.3		// autopiloten
+static float m_ap_deadband_deg = 0.6;
+static float m_ap_restart_deg = 1.2;
+static volatile bool m_ap_lage = false;	// senaste målet kom från autopiloten
+// 30.33 (granskningen H2): nödstopp/heartbeat: styrmotorn stilla tills ett nytt mål kommer.
+static volatile bool m_stoppad = false;
 // Står hjulen still under inbromsningen (mer friktion när drivhjulen snurrar,
 // mk1 2026-10-15: fastnade på 2,5° med duty 0,12) ökas kraften stegvis tills de
 // rör sig igen. Nollas när målet nås eller ett nytt mål kommer.
@@ -172,19 +185,38 @@ bool styrpos_set_autocentrering(bool on) {
 	return ok;
 }
 
-bool styrpos_target_deg(int vesc_id, float deg) {
+static bool satt_mal(int vesc_id, float deg, bool ap) {
 	if (!styrpos_available()) {
 		return false;
 	}
 	utils_truncate_number(&deg, -STYRPOS_MAX_DEG, STYRPOS_MAX_DEG);
 	if (fabsf(deg - m_target_deg) > 0.5) {
-		m_settled = false;	// nytt mål: kör dit
-		m_boost = 0.0;
+		m_boost = 0.0;	// nytt mål: börja om med kraften
 	}
+	if (styr_slapp(deg, m_settle_target, ap ? STYRPOS_AP_SLAPP_DEG : STYRPOS_SLAPP_DEG)) {
+		m_settled = false;	// målet har flyttat sig från där styrningen ställde sig: kör dit
+	}
+	m_ap_lage = ap;
 	m_target_deg = deg;
 	m_vesc_id = vesc_id;
 	m_last_cmd = chVTGetSystemTimeX();
+	m_stoppad = false;
 	return true;
+}
+
+bool styrpos_target_deg(int vesc_id, float deg) {
+	return satt_mal(vesc_id, deg, false);
+}
+
+bool styrpos_ap_target_deg(int vesc_id, float deg) {
+	return satt_mal(vesc_id, deg, true);
+}
+
+void styrpos_nodstopp(void) {
+	m_stoppad = true;
+	if (m_vesc_id >= 0) {
+		set_duty(m_vesc_id, 0.0);
+	}
 }
 
 bool styrpos_command(int vesc_id, float magnitude) {
@@ -257,13 +289,18 @@ void styrpos_update(void) {
 		m_stall_timing = false;
 		return;
 	}
-	if (!styrpos_available()) {
+	if (!styrpos_available() || m_stoppad) {
 		stop();
 		return;
 	}
 
 	float err = m_target_deg - frontangle;
-	if (m_settled && fabsf(err) < m_restart_deg) {
+	bool settled = m_settled;
+	int steg = styr_steg(&settled, &m_settle_target, m_target_deg, frontangle,
+			m_ap_lage ? m_ap_deadband_deg : m_deadband_deg,
+			m_ap_lage ? m_ap_restart_deg : m_restart_deg);
+	m_settled = settled;
+	if (steg == STYR_STA) {
 		// Står på målet: rätta inte småfel, bara stora (se m_restart_deg).
 		if (m_driving) {
 			set_duty(m_vesc_id, 0.0);
@@ -273,10 +310,8 @@ void styrpos_update(void) {
 		m_stall_timing = false;
 		return;
 	}
-	m_settled = false;
-	bool reached = fabsf(err) < m_deadband_deg;
+	bool reached = steg == STYR_NADD;
 	if (reached) {
-		m_settled = true;
 		m_boost = 0.0;
 	}
 	bool stale = chVTTimeElapsedSinceX(m_last_cmd) > MS2ST(STYRPOS_HOLD_MS);
@@ -405,16 +440,20 @@ static void terminal_cmd_styrlage(int argc, const char **argv) {
 			m_deadband_deg = (float)atof(argv[2]);
 		} else if (argc >= 3 && strcmp(argv[1], "aterstart") == 0) {
 			m_restart_deg = (float)atof(argv[2]);
+		} else if (argc >= 3 && strcmp(argv[1], "apdodband") == 0) {
+			m_ap_deadband_deg = (float)atof(argv[2]);
+		} else if (argc >= 3 && strcmp(argv[1], "apaterstart") == 0) {
+			m_ap_restart_deg = (float)atof(argv[2]);
 		} else {
-			commands_printf("Okänt: styrlage [vinkel|duty|tecken|max X|zon X|sakta X|min X|dodband X|aterstart X]\n");
+			commands_printf("Okänt: styrlage [vinkel|duty|tecken|max X|zon X|sakta X|min X|dodband X|aterstart X|apdodband X|apaterstart X]\n");
 			return;
 		}
 	}
-	commands_printf("Styrläge: %s%s. max %.2f, saktar in sista %.1f° från %.2f till %.2f, stannar inom ±%.1f°, rättar igen över %.1f°, tecken %+.0f. "
+	commands_printf("Styrläge: %s%s. max %.2f, saktar in sista %.1f° från %.2f till %.2f, stannar inom ±%.1f°, rättar igen över %.1f° (autopiloten ±%.1f°/%.1f°), tecken %+.0f. "
 			"Mål %.1f°, nu %.1f°. Nollställs vid omstart.\n",
 			m_enabled ? "vinkel (spaken = hjulens vinkel)" : "duty (spaken = motorns fart)",
 			(m_enabled && !styrpos_available()) ? " – autocentrering av eller givaren ej OK/kalibrerad, kör duty" : "",
-			(double)m_max_duty, (double)m_zone_deg, (double)m_slow_duty, (double)m_min_duty, (double)m_deadband_deg, (double)m_restart_deg, (double)m_sign,
+			(double)m_max_duty, (double)m_zone_deg, (double)m_slow_duty, (double)m_min_duty, (double)m_deadband_deg, (double)m_restart_deg, (double)m_ap_deadband_deg, (double)m_ap_restart_deg, (double)m_sign,
 			(double)m_target_deg, (double)frontangle);
 	print_status();
 }
@@ -443,8 +482,9 @@ void styrpos_init(void) {
 	terminal_register_command_callback(
 			"styrlage",
 			"Styrning: vinkel (spaken = hjulens vinkel, centrerar själv) eller duty (som förut). "
-			"Även tecken, max X (full fart), zon X (grader där den saktar in), sakta X, min X, dodband X (grader), aterstart X (grader).",
-			"[vinkel|duty|tecken|max X|zon X|sakta X|min X|dodband X|aterstart X]",
+			"Även tecken, max X (full fart), zon X (grader där den saktar in), sakta X, min X, dodband X (grader), aterstart X (grader), "
+			"apdodband X / apaterstart X (autopiloten, standard 0,6/1,2).",
+			"[vinkel|duty|tecken|max X|zon X|sakta X|min X|dodband X|aterstart X|apdodband X|apaterstart X]",
 			terminal_cmd_styrlage);
 }
 
@@ -458,5 +498,7 @@ int styrpos_status(void) { return STYRPOS_STATUS_INGEN_GIVARE; }
 bool styrpos_set_autocentrering(bool on) { (void)on; return false; }
 bool styrpos_command(int vesc_id, float magnitude) { (void)vesc_id; (void)magnitude; return false; }
 bool styrpos_target_deg(int vesc_id, float deg) { (void)vesc_id; (void)deg; return false; }
+bool styrpos_ap_target_deg(int vesc_id, float deg) { (void)vesc_id; (void)deg; return false; }
+void styrpos_nodstopp(void) {}
 
 #endif

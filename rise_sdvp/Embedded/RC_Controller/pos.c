@@ -20,6 +20,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include "ch.h"
+#include "tid.h"
 #include "hal.h"
 #include "ahrs.h"
 #include "stm32f4xx_conf.h"
@@ -38,6 +39,7 @@
 #include "comm_can.h"
 #include "hydraulic.h"
 #include "pos.h"
+#include "autopilot.h"
 #include "adconv.h"
 #include "bmi160_wrapper.h"
 #include "bmi270_wrapper.h"
@@ -103,6 +105,9 @@ static void correct_pos_gps(POS_STATE *pos);
 static void ubx_rx_rawx(ubx_rxm_rawx *rawx);
 
 int iDebug;
+static volatile bool m_enu_satt = false;			// 30.33: nollpunkten satt av RCS/basen sedan start
+static volatile systime_t m_gps_giltig_tid = 0;	// 30.33: senaste giltiga GPS-position
+static volatile bool m_gps_giltig_har = false;
 
 static void mc_values_received(mc_values *val);
 static void vehicle_update_pos(float distance, float turn_rad_rear, float angle_diff, float speed);
@@ -387,7 +392,7 @@ static volatile systime_t m_ext_yaw_time = 0;
 static volatile bool m_ext_yaw_have = false;
 
 bool pos_ext_yaw_fresh(void) {
-	return m_ext_yaw_have && ST2MS(chVTTimeElapsedSinceX(m_ext_yaw_time)) < EXT_YAW_MAX_AGE_MS;
+	return m_ext_yaw_have && tid_ms_sedan(m_ext_yaw_time) < EXT_YAW_MAX_AGE_MS;
 }
 
 void pos_set_ext_yaw(float yaw, float acc) {
@@ -414,7 +419,7 @@ void pos_set_ext_yaw(float yaw, float acc) {
 }
 #endif
 
-void pos_set_enu_ref(double lat, double lon, double height) {
+static void satt_enu_ref(double lat, double lon, double height) {
 
 	double x, y, z;
 	utils_llh_to_xyz(lat, lon, height, &x, &y, &z);
@@ -452,6 +457,74 @@ void pos_set_enu_ref(double lat, double lon, double height) {
 	m_gps.local_init_done = true;
 
 	chMtxUnlock(&m_mutex_gps); //
+}
+
+/*
+ * 30.33 (granskningen 2026-11-24 K2): ny nollpunkt för ENU. Rutten i autopiloten och
+ * positionen räknas om till den nya nollpunkten, så att de ligger kvar på samma ställe i
+ * verkligheten. Förut flyttades hela rutten lika långt som nollpunkten (t.ex. när RCS
+ * bytte nollpunkt vid återanslutning eller VRS-basen flyttade sig).
+ */
+static GPS_STATE m_omr_gammal;
+static GPS_STATE m_omr_ny;
+
+static void omrakna_punkt(float *x, float *y, float *z) {
+	const GPS_STATE *g = &m_omr_gammal;
+	const GPS_STATE *n = &m_omr_ny;
+	const double ex = (double)*x, ey = (double)*y, ez = (double)*z;
+	// ENU (gammal) -> ECEF: i + R^T * enu
+	const double X = g->ix + (double)g->r1c1 * ex + (double)g->r2c1 * ey + (double)g->r3c1 * ez;
+	const double Y = g->iy + (double)g->r1c2 * ex + (double)g->r2c2 * ey + (double)g->r3c2 * ez;
+	const double Z = g->iz + (double)g->r1c3 * ex + (double)g->r2c3 * ey + (double)g->r3c3 * ez;
+	// ECEF -> ENU (ny): R * (xyz - i)
+	const double dx = X - n->ix, dy = Y - n->iy, dz = Z - n->iz;
+	*x = (float)((double)n->r1c1 * dx + (double)n->r1c2 * dy + (double)n->r1c3 * dz);
+	*y = (float)((double)n->r2c1 * dx + (double)n->r2c2 * dy + (double)n->r2c3 * dz);
+	*z = (float)((double)n->r3c1 * dx + (double)n->r3c2 * dy + (double)n->r3c3 * dz);
+}
+
+void pos_set_enu_ref(double lat, double lon, double height) {
+	chMtxLock(&m_mutex_gps);
+	m_omr_gammal = m_gps;
+	chMtxUnlock(&m_mutex_gps);
+
+	satt_enu_ref(lat, lon, height);
+	m_enu_satt = true;
+
+	if (!m_omr_gammal.local_init_done) {
+		return;
+	}
+
+	chMtxLock(&m_mutex_gps);
+	m_omr_ny = m_gps;
+	chMtxUnlock(&m_mutex_gps);
+
+	float fx = 0.0f, fy = 0.0f, fz = 0.0f;
+	omrakna_punkt(&fx, &fy, &fz);	// gamla nollpunkten i nya ENU, bara för utskriften
+	if (sqrtf(fx * fx + fy * fy) > 0.01f) {
+		commands_printf("ENU-nollpunkten flyttad %.2f m: rutten och positionen omraknade (ligger kvar)",
+				(double)sqrtf(fx * fx + fy * fy));
+	}
+
+	autopilot_omrakna_rutt(omrakna_punkt);
+
+	chMtxLock(&m_mutex_pos);
+	omrakna_punkt(&m_pos.px, &m_pos.py, &m_pos.pz);
+	omrakna_punkt(&m_pos.px_gps, &m_pos.py_gps, &m_pos.pz_gps);
+	omrakna_punkt(&m_pos.px_gps_last, &m_pos.py_gps_last, &m_pos.pz_gps_last);
+	chMtxUnlock(&m_mutex_pos);
+}
+
+bool pos_enu_ref_satt(void) {
+	return m_enu_satt;
+}
+
+/** Millisekunder sedan senaste giltiga GPS-position (30.33, för autopilotens GPS-vakt). */
+uint32_t pos_ms_sedan_gps(void) {
+	if (!m_gps_giltig_har) {
+		return UINT32_MAX;
+	}
+	return tid_ms_sedan(m_gps_giltig_tid);
 }
 
 void pos_get_enu_ref(double *llh) {
@@ -503,9 +576,10 @@ bool pos_input_nmea(const char *data) {
 #endif
 	}
 
-	// Only use valid fixes
-//	if (gga.fix_type == 1 || gga.fix_type == 2 || gga.fix_type == 4 || gga.fix_type == 5) {
-	if (1) {
+	// Only use valid fixes. 30.33 (granskningen M12): filtret var avslaget (if (1)), så en GGA
+	// utan fix (kallstart, under tak, antennfel) gav lat/lon 0 och en position tusentals km
+	// bort som drog positionen och kursen dit. Float (5) godtas som förut.
+	if (gga_res > 0 && (gga.fix_type == 1 || gga.fix_type == 2 || gga.fix_type == 4 || gga.fix_type == 5)) {
 		// Convert llh to ecef
 		double sinp = sin(gga.lat * D_PI / D(180.0));
 		double cosp = cos(gga.lat * D_PI / D(180.0));
@@ -590,6 +664,8 @@ bool pos_input_nmea(const char *data) {
 			m_pos.gps_corr_cnt = 0.0;
 
 			chMtxUnlock(&m_mutex_pos);
+			m_gps_giltig_tid = chVTGetSystemTimeX();
+			m_gps_giltig_har = true;
 		} else {
 			//If no initiation done before initiate now
 			chMtxUnlock(&m_mutex_gps);
@@ -616,7 +692,7 @@ void pos_reset_attitude(void) {
  * The time since GPS correction was applied in milliseconds.
  */
 int pos_time_since_gps_corr(void) {
-	return ST2MS(chVTTimeElapsedSinceX(m_pos.gps_corr_time));
+	return (int)tid_ms_sedan(m_pos.gps_corr_time);
 }
 
 void pos_base_rtcm_obs(rtcm_obs_header_t *header, rtcm_obs_t *obs, int obs_num) {
@@ -1248,7 +1324,9 @@ static void init_gps_local(GPS_STATE *gps) {
 	gps->iy = gps->y;
 	gps->iz = gps->z;
 
-	pos_set_enu_ref(60.06314934424684, 18.07893415029704, 0);
+	// Inbyggd startnollpunkt (verkstaden) tills RCS eller basstationen sätter en; räknas
+	// inte som satt (pos_enu_ref_satt), se 30.33.
+	satt_enu_ref(60.06314934424684, 18.07893415029704, 0);
 }
 
 static void ublox_relposned_rx(ubx_nav_relposned *pos) {

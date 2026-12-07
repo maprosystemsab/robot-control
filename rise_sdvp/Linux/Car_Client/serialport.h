@@ -75,6 +75,7 @@ public Q_SLOTS:
 
 protected:
     void run();
+    void felStang();
 
 private:
     QMutex mMutex;

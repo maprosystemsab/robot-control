@@ -20,6 +20,7 @@
 #include <string.h>
 #include <stdio.h>
 #include "ch.h"
+#include "tid.h"
 #include "hal.h"
 #include "servo_simple.h"
 #include "utils.h"
@@ -32,6 +33,7 @@
 #include "hydraulic.h"
 #include "pos_uwb.h"
 #include "attributes_masks.h"
+#include "ap_geometri.h"
 //#include "servo_vesc.h"
 // Defines
 #define AP_HZ						100 // Hz
@@ -81,9 +83,23 @@ static bool m_en_angle_dist_comp; // Enable angle-distance compensation for stee
 #define AP_SIDA_KI			0.03	// rad per (m * s)
 #define AP_SIDA_MAX			0.10	// rad (ca 6 grader)
 #define AP_SIDA_MAX_FEL		1.5		// m; större fel (påväg in, skarp kurva) integreras inte
+#define AP_SIDA_RAK_DEG		10.0	// 30.33: integrera bara när banan och fordonet är raka inom detta
+#define AP_SIDA_LACK_S		20.0	// 30.33: I-delens läckage (tidskonstant, s)
+#define AP_SIDA_NY_RAD_S	1.0		// 30.33: så länge utan rak del = sväng; nästa raka del nollar I-delen
 static float m_sida_i = 0.0;
+static float m_sida_sving_s = 0.0;
 static systime_t m_sida_t = 0;
 #endif
+// 30.33 (granskningen K3): största fönster för målpunkten (ap_set_look_ahead).
+#define AP_LOOK_AHEAD_MAX	32
+// 30.33 (granskningen M1): banans slut räknas som nått när fordonet är så här nära.
+#define AP_SLUT_NARA_M		0.3f
+// 30.33 (granskningen H3): pausa (fart 0, rutten kvar) om ingen giltig GPS-position kommit
+// på så här länge, och fortsätt när den kommer igen. Ingen fix-spärr: Float räcker.
+#define AP_GPS_MAX_MS		2000
+static bool m_gps_vakt = true;		// ap_gpsvakt 0 stänger av (bara i RAM, t.ex. upphissad inne)
+static bool m_gps_pausad = false;
+static bool m_rutt_full = false;	// 30.33: punkter vägrades för att rutten var full
 // Förutseende (30.24): autopiloten räknar på var fordonet är om m_forutse_s sekunder
 // (rakt fram i nuvarande fart och kurs) i stället för var det är nu. Styrningen hinner
 // inte med direkt (hydraulventil, långsam styrmotor), så utan förutseende svänger
@@ -128,6 +144,7 @@ static void terminal_dynamic_rad(int argc, const char **argv); // Terminal comma
 static void terminal_angle_dist_comp(int argc, const char **argv); // Terminal command: enable/disable angle-distance compensation
 static void terminal_look_ahead(int argc, const char **argv); // Terminal command: set look-ahead distance
 static void terminal_forutse(int argc, const char **argv); // Terminal: förutseende (s)
+static void terminal_gpsvakt(int argc, const char **argv); // Terminal: GPS-vakten på/av
 static void reset_state(void); // Reset autopilot state variables (internal)
 
 // Initialize the autopilot module
@@ -213,6 +230,13 @@ void autopilot_init(void) {
 			"Set the look-ahead distance along the route in points",
 			"[points]",
 			terminal_look_ahead);
+
+	terminal_register_command_callback(
+			"ap_gpsvakt",
+			"GPS-vakten: autopiloten star still om ingen GPS-position kommit pa 2 s.\n"
+			"  1 - pa (standard), 0 - av (bara i RAM, t.ex. upphissad inomhus)",
+			"[0|1]",
+			terminal_gpsvakt);
 
 	terminal_register_command_callback(
 			"ap_forutse",
@@ -302,6 +326,7 @@ bool autopilot_replace_route(ROUTE_POINT *p) {
 		add_point(p, true);
 		ret = true;
 	} else {
+		m_rutt_full = false;
 		// Check if we're using time-based routing (time > 0)
 		bool time_mode = p->time > 0;
 
@@ -454,8 +479,10 @@ void autopilot_set_active(bool active) {
 	// If activating and was previously inactive, record start time
 	if (active && !m_is_active) {
 		m_start_time = pos_get_ms_today();
+		m_gps_pausad = false;
 #ifdef IS_ROBANT
 		m_sida_i = 0.0;
+		m_sida_sving_s = 0.0;
 #endif
 //		m_sync_rx = false; // Commented out: reset sync flag on activation
 	}
@@ -464,6 +491,9 @@ void autopilot_set_active(bool active) {
 	// övergången, timeout-tråden anropar detta var 10:e ms så länge förbindelsen saknas).
 	if (!active && m_is_active) {
 		motor_stop();
+		// 30.33 (granskningen K1/L4): fartmålet och fartens I-del nollas, så att inget
+		// gammalt mål kan rampa upp sidorna efteråt.
+		motor_ap_stoppad();
 	}
 
 	// Set active state
@@ -476,6 +506,25 @@ void autopilot_set_active(bool active) {
 
 	// Unlock mutex
 	chMtxUnlock(&m_ap_lock);
+}
+
+/*
+ * 30.33 (granskningen K2): räkna om hela rutten till en ny ENU-nollpunkt (anropas av
+ * pos_set_enu_ref), så att den ligger kvar på samma ställe i verkligheten.
+ */
+void autopilot_omrakna_rutt(void (*f)(float *x, float *y, float *z)) {
+	chMtxLock(&m_ap_lock);
+	for (int i = 0;i < AP_ROUTE_SIZE;i++) {
+		f(&m_route[i].px, &m_route[i].py, &m_route[i].pz);
+	}
+	f(&m_rp_now.px, &m_rp_now.py, &m_rp_now.pz);
+	f(&m_point_rx_prev.px, &m_point_rx_prev.py, &m_point_rx_prev.pz);
+	chMtxUnlock(&m_ap_lock);
+}
+
+// 30.33: sant om punkter har vägrats för att rutten är full (nollas när rutten rensas)
+bool autopilot_route_full(void) {
+	return m_rutt_full;
 }
 
 // Check if autopilot is currently active
@@ -632,6 +681,22 @@ void autopilot_set_turn_rad(float rad) {
 	m_turn_rad_now = rad;
 }
 #endif
+
+// Index i rutten för plats i räknat från m_point_now, med samma omslag som förut
+// (upprepade rutter börjar om från början, en rutt som slagit runt i bufferten fortsätter
+// från början av bufferten).
+static int ruttindex(int i) {
+	if (i >= m_point_last) {
+		if (m_point_now <= m_point_last) {
+			while (i >= m_point_last && m_point_last > 0) {
+				i -= m_point_last;
+			}
+		} else if (i >= AP_ROUTE_SIZE) {
+			i -= AP_ROUTE_SIZE;
+		}
+	}
+	return i;
+}
 
 // Main autopilot thread function
 // This thread runs at AP_HZ (100Hz) and performs the following tasks:
@@ -803,30 +868,22 @@ static THD_FUNCTION(ap_thread, arg) {
 			if (look_ahead >= len) {
 				look_ahead = len-1;
 			}
+			if (look_ahead > AP_LOOK_AHEAD_MAX) {
+				look_ahead = AP_LOOK_AHEAD_MAX;
+			}
 
-			int start;
-			int end;
 			ROUTE_POINT rp_now; // The point we should follow now.
 			int circle_intersections = 0;
 			bool last_point_reached = false;
-
-			if (m_is_route_started) {
-				start = m_point_now;
-				end = m_point_now + look_ahead;
-			} else { // initially, go to first point of the route
-				start = 0;
-				end = 0;
-				rp_now = m_route[0];
-				circle_intersections = 1;
-
-				if (utils_rp_distance(&rp_now, &vehicle_pos) < 1.5*m_rad_now) // leave a bit more slack than turn radius, might come from a very bad angle
-					m_is_route_started = true;
-			}
 
 			// Last point in route
 			int last_point_ind = m_point_last - 1;
 			if (last_point_ind < 0) {
 				last_point_ind += AP_ROUTE_SIZE;
+			}
+			int last_prev_ind = last_point_ind - 1;
+			if (last_prev_ind < 0) {
+				last_prev_ind += AP_ROUTE_SIZE;
 			}
 
 			ROUTE_POINT *rp_last = &m_route[last_point_ind]; // Last point on route
@@ -837,157 +894,99 @@ static THD_FUNCTION(ap_thread, arg) {
 			ROUTE_POINT *closest2_speed = &m_route[1];
 
 			ROUTE_POINT *closest_to_vehicle = &m_route[0];
-/*			if ((iDebug==23))
-			{
-				commands_printf("closest_to_vehicle, x: %f, y: %f",closest_to_vehicle->px,closest_to_vehicle->py);
-			}*/
-
-			for (int i = start;i < end;i++) {
-				int ind = i; // First point index for this iteration
-				int indn = i + 1; // Next point index for this iteration
-
-				// Wrap around
-				if (ind >= m_point_last) {
-					if (m_point_now <= m_point_last) {
-						ind -= m_point_last;
-					} else {
-						if (ind >= AP_ROUTE_SIZE) {
-							ind -= AP_ROUTE_SIZE;
-						}
-					}
-				}
-
-				// Wrap around
-				if (indn >= m_point_last) {
-					if (m_point_now <= m_point_last) {
-						indn -= m_point_last;
-					} else {
-						if (indn >= AP_ROUTE_SIZE) {
-							indn -= AP_ROUTE_SIZE;
-						}
-					}
-				}
-
-				// Find closest point to vehicle
-				if (utils_rp_distance(&vehicle_pos, &m_route[ind]) <
-						utils_rp_distance(&vehicle_pos, closest_to_vehicle)) {
-					closest_to_vehicle = &m_route[ind];
-				}
-
-				// Check for circle intersection. If there are many intersections
-				// found in this loop, the last one will be used.
-				ROUTE_POINT int1, int2;
-				ROUTE_POINT *p1, *p2;
-				p1 = &m_route[ind];
-				p2 = &m_route[indn];
-
-				// If the next point has a time before the current point and repeat route is
-				// active we have completed a full route. Increase its time by the repetition time.
-				if (main_config.ap_repeat_routes && utils_time_before(p2->time, p1->time)) {
-					p2->time += main_config.ap_time_add_repeat_ms;
-					if (p2->time > MS_PER_DAY) {
-						p2->time -= MS_PER_DAY;
-					}
-				}
-
-				int res = utils_circle_line_int(vehicle_cx, vehicle_cy, m_rad_now, p1, p2, &int1, &int2);
-
-				if (res) {
-					closest1_speed = p1;
-					closest2_speed = p2;
-				}
-
-				// One intersection. Use it.
-				if (res == 1) {
-					circle_intersections++;
-					rp_now = int1;
-				}
-
-				// Two intersections. Use the point with the most "progress" on the route.
-				if (res == 2) {
-					circle_intersections += 2;
-
-					if (utils_rp_distance(&int1, p2) < utils_rp_distance(&int2, p2)) {
-						rp_now = int1;
-					} else {
-						rp_now = int2;
-					}
-				}
-
-				if (res > 0) {
-					rp_ls1 = &m_route[ind];
-					rp_ls2 = &m_route[indn];
-				}
-
-				// If we aren't repeating routes and there is an intersection on the last
-				// line segment, go straight to the last point.
-				if (!main_config.ap_repeat_routes) {
-					if (indn == last_point_ind && circle_intersections > 0) {
-						if (res > 0) {
-							last_point_reached = true;
-						}
-						break;
-					}
-				}
-			}
-
-			attributes_now = m_is_route_started ? closest_to_vehicle->attributes : 0;
 
 			// Look for closest points
-			ROUTE_POINT closest; // Closest point on route to vehicle
+			ROUTE_POINT closest = m_route[0]; // Closest point on route to vehicle
 			ROUTE_POINT *closest1 = &m_route[0]; // Start of closest line segment
 			ROUTE_POINT *closest2 = &m_route[1]; // End of closest line segment
 			int closest1_ind = 0; // Index of the first closest point
-
 			bool closest_set = false;
 
-			for (int i = start;i < end;i++) {
-				int ind = i; // First point index for this iteration
-				int indn = i + 1; // Next point index for this iteration
-
-				// Wrap around
-				if (ind >= m_point_last) {
-					if (m_point_now <= m_point_last) {
-						ind -= m_point_last;
-					} else {
-						if (ind >= AP_ROUTE_SIZE) {
-							ind -= AP_ROUTE_SIZE;
-						}
+			if (m_is_route_started) {
+				// 30.33 (granskningen 2026-11-24 K3): närmaste segment är nuvarande eller
+				// nästa, högst ett steg fram per varv. Förut söktes närmaste punkt inom 8
+				// punkter, och med helfältsbanor (en punkt per rad) kunde den hoppa till
+				// grannraden när den låg närmare än tittavståndet.
+				int bas = m_point_now;
+				int i0 = ruttindex(bas);
+				int i1 = ruttindex(bas + 1);
+				apg_narmast_pa_segment(&m_route[i0], &m_route[i1], vehicle_cx, vehicle_cy, &closest);
+				float d0 = utils_rp_distance(&closest, &vehicle_pos);
+				closest1 = &m_route[i0];
+				closest2 = &m_route[i1];
+				closest1_ind = i0;
+				closest_set = true;
+				bool sista_seg = !main_config.ap_repeat_routes && i1 == last_point_ind;
+				if (!sista_seg && len > 2) {
+					int i2 = ruttindex(bas + 2);
+					ROUTE_POINT tmp;
+					float d1 = apg_narmast_pa_segment(&m_route[i1], &m_route[i2], vehicle_cx, vehicle_cy, &tmp);
+					if (d1 <= d0) {
+						closest = tmp;
+						closest1 = &m_route[i1];
+						closest2 = &m_route[i2];
+						closest1_ind = i1;
+						bas++;
 					}
 				}
 
-				// Wrap around
-				if (indn >= m_point_last) {
-					if (m_point_now <= m_point_last) {
-						indn -= m_point_last;
-					} else {
-						if (indn >= AP_ROUTE_SIZE) {
-							indn -= AP_ROUTE_SIZE;
+				// Fönstret framåt från närmaste segment, högst look_ahead segment och
+				// aldrig förbi banans slut när rutterna inte upprepas.
+				const ROUTE_POINT *pp[AP_LOOK_AHEAD_MAX + 1];
+				int nseg = 0;
+				bool sista_ar_slut = false;
+				pp[0] = &m_route[ruttindex(bas)];
+				for (int k = 0;k < look_ahead;k++) {
+					int ind = ruttindex(bas + k);
+					int indn = ruttindex(bas + k + 1);
+					ROUTE_POINT *p1 = &m_route[ind];
+					ROUTE_POINT *p2 = &m_route[indn];
+
+					// Find closest point to vehicle (attributes)
+					if (utils_rp_distance(&vehicle_pos, p1) <
+							utils_rp_distance(&vehicle_pos, closest_to_vehicle)) {
+						closest_to_vehicle = p1;
+					}
+
+					// If the next point has a time before the current point and repeat route is
+					// active we have completed a full route. Increase its time by the repetition time.
+					if (main_config.ap_repeat_routes && utils_time_before(p2->time, p1->time)) {
+						p2->time += main_config.ap_time_add_repeat_ms;
+						if (p2->time > MS_PER_DAY) {
+							p2->time -= MS_PER_DAY;
 						}
 					}
-				}
 
-				ROUTE_POINT tmp;
-				ROUTE_POINT *p1, *p2;
-				p1 = &m_route[ind];
-				p2 = &m_route[indn];
-				utils_closest_point_line(p1, p2, vehicle_cx, vehicle_cy, &tmp);
-
-				if (!closest_set || utils_rp_distance(&tmp, &vehicle_pos) < utils_rp_distance(&closest, &vehicle_pos)) {
-					closest_set = true;
-					closest = tmp;
-					closest1 = p1;
-					closest2 = p2;
-					closest1_ind = ind;
-				}
-
-				// Do not look past the last point if we aren't repeating routes.
-				if (!main_config.ap_repeat_routes) {
-					if (indn == last_point_ind) {
+					pp[++nseg] = p2;
+					if (!main_config.ap_repeat_routes && indn == last_point_ind) {
+						sista_ar_slut = true;
 						break;
 					}
 				}
+
+				APG_MAL mal;
+				apg_valj_mal(pp, nseg, vehicle_cx, vehicle_cy, m_rad_now, sista_ar_slut, &mal);
+				if (mal.hittad) {
+					circle_intersections = 1;
+					rp_now = mal.mal;
+					rp_ls1 = (ROUTE_POINT*)pp[mal.seg];
+					rp_ls2 = (ROUTE_POINT*)pp[mal.seg + 1];
+					closest1_speed = rp_ls1;
+					closest2_speed = rp_ls2;
+				}
+				if (mal.slutet_inne) {
+					last_point_reached = true;
+				}
+			} else { // initially, go to first point of the route
+				rp_now = m_route[0];
+				circle_intersections = 1;
+
+				if (utils_rp_distance(&rp_now, &vehicle_pos) < 1.5*m_rad_now) // leave a bit more slack than turn radius, might come from a very bad angle
+					m_is_route_started = true;
 			}
+
+			attributes_now = m_is_route_started ? closest_to_vehicle->attributes : 0;
+			(void)closest_set;	// används bara av RobAnts sidofel
 
 			if (circle_intersections == 0) {
 				closest1_speed = closest1;
@@ -1014,7 +1013,12 @@ static THD_FUNCTION(ap_thread, arg) {
 			print_before = m_print_closest_point;
 
 			if (last_point_reached) {
-				rp_now = *rp_last;
+				// 30.33: sikta på förlängningen av sista segmentet (förut rakt på sista
+				// punkten, som kom allt närmare och gav orolig styrning).
+				apg_mal_efter_slutet(&m_route[last_prev_ind], rp_last, vehicle_cx, vehicle_cy,
+						m_rad_now, &rp_now);
+				rp_ls1 = &m_route[last_prev_ind];
+				rp_ls2 = rp_last;
 			} else {
 				// Use the closest point on the considered route if no
 				// circle intersection is found.
@@ -1025,9 +1029,13 @@ static THD_FUNCTION(ap_thread, arg) {
 				}
 			}
 
-			// Check if the end of route is reached
+			// Check if the end of route is reached. 30.33 (granskningen M1): först när fordonet
+			// passerat sista punkten i banans riktning eller är närmare än AP_SLUT_NARA_M;
+			// förut slutade raden ett tittavstånd (ofta 1-2,5 m) för tidigt.
 			if (!main_config.ap_repeat_routes && m_route_left < 3 &&
-					utils_rp_distance(&m_route[last_point_ind], &verklig_pos) < m_rad_now) {
+					utils_rp_distance(&m_route[last_point_ind], &verklig_pos) < m_rad_now &&
+					apg_slutet_passerat(&m_route[last_prev_ind], &m_route[last_point_ind],
+							verklig_pos.px, verklig_pos.py, AP_SLUT_NARA_M)) {
 				m_route_end = true;
 			} else {
 				m_route_end = false;
@@ -1048,22 +1056,53 @@ static THD_FUNCTION(ap_thread, arg) {
 
 #ifdef IS_ROBANT
 				{
-					float dt = ST2MS(chVTTimeElapsedSinceX(m_sida_t)) / 1000.0;
+					float dt = tid_s_sedan(m_sida_t);
 					m_sida_t = chVTGetSystemTimeX();
 					if (dt > 0.2) {
 						dt = 0.2;
 					}
-					// Sidofel: + = fordonet till vänster om linjen (closest1 -> closest2).
+					// 30.33 (granskningen M5): I-delen laddades upp i U-svängarna (pure pursuit
+					// genar, felet hamnar på insidan) och varje rad började med ca 3° snedstyrning.
+					// Nu integreras bara på raka delar (närmaste segment och målets segment åt
+					// samma håll, och fordonet åt samma håll som banan, båda inom AP_SIDA_RAK_DEG),
+					// inte när styrningen är mättad; I-delen läcker ut (AP_SIDA_LACK_S) och nollas
+					// när en ny rak del börjar efter en sväng.
 					float sx = closest2->px - closest1->px;
 					float sy = closest2->py - closest1->py;
 					float slen = sqrtf(sx * sx + sy * sy);
-					if (closest_set && m_is_route_started && slen > 0.05 && pos_now.speed > 0.1) {
+					bool rak = false;
+					if (closest_set && m_is_route_started && slen > 0.05) {
+						const float seg_dir = atan2f(sy, sx);
+						const float fordon_dir = -pos_now.yaw * M_PI / 180.0;
+						float mal_dir = seg_dir;
+						float lx = rp_ls2->px - rp_ls1->px;
+						float ly = rp_ls2->py - rp_ls1->py;
+						if (circle_intersections > 0 && (lx * lx + ly * ly) > 0.0025) {
+							mal_dir = atan2f(ly, lx);
+						}
+						const float grans = AP_SIDA_RAK_DEG * M_PI / 180.0;
+						rak = fabsf(utils_angle_difference_rad(mal_dir, seg_dir)) < grans &&
+								fabsf(utils_angle_difference_rad(fordon_dir, seg_dir)) < grans;
+					}
+					if (rak) {
+						if (m_sida_sving_s >= AP_SIDA_NY_RAD_S) {
+							m_sida_i = 0.0;	// ny rad efter en sväng
+						}
+						m_sida_sving_s = 0.0;
+					} else {
+						m_sida_sving_s += dt;
+					}
+					const float max_styr = main_config.vehicle.steering_max_angle_rad * autopilot_get_steering_scale();
+					const bool mattad = fabsf(steering_angle - m_sida_i) >= max_styr;
+					if (rak && !mattad && pos_now.speed > 0.1) {
+						// Sidofel: + = fordonet till vänster om linjen (closest1 -> closest2).
 						float sida = (sx * (vehicle_cy - closest.py) - sy * (vehicle_cx - closest.px)) / slen;
 						if (fabsf(sida) < AP_SIDA_MAX_FEL) {
 							m_sida_i += AP_SIDA_KI * sida * dt;
 							utils_truncate_number_abs(&m_sida_i, AP_SIDA_MAX);
 						}
 					}
+					m_sida_i -= m_sida_i * (dt / AP_SIDA_LACK_S);
 					// + styrvinkel = sväng vänster; till vänster om linjen ska den svänga höger.
 					steering_angle -= m_sida_i;
 				}
@@ -1136,6 +1175,25 @@ static THD_FUNCTION(ap_thread, arg) {
 
 				utils_truncate_number_abs(&speed, main_config.ap_max_speed);
 
+				// 30.33 (granskningen H3): ingen giltig GPS-position på AP_GPS_MAX_MS: stå
+				// still med rutten kvar (förut körde den vidare på hjulgivare och gyro hur
+				// länge som helst). Inte med UWB eller simulerad motor.
+				bool gps_gammal = m_gps_vakt && !main_config.vehicle.use_uwb_pos &&
+						!main_config.vehicle.simulate_motor &&
+						(attributes_now & ATTR_POSITIONING_MASK) != ATTR_POSITIONING_UWB &&
+						pos_ms_sedan_gps() > AP_GPS_MAX_MS;
+				if (gps_gammal != m_gps_pausad) {
+					m_gps_pausad = gps_gammal;
+					if (gps_gammal) {
+						commands_printf("Autopilot: ingen GPS-position pa %d ms, star still (rutten ligger kvar)", AP_GPS_MAX_MS);
+					} else {
+						commands_printf("Autopilot: GPS-positionen ar tillbaka, kor vidare");
+					}
+				}
+				if (gps_gammal) {
+					speed = 0.0;
+				}
+
 				// All vehicle-specific control moved to motor_control
 				motor_set_steering_autopilot(steering_angle, circle_radius);
 				motor_set_speed_autopilot(speed);
@@ -1144,6 +1202,7 @@ static THD_FUNCTION(ap_thread, arg) {
 
 		if (m_route_end) {
 			motor_handle_route_end();
+			motor_ap_stoppad();	// 30.33: sidorna stannar direkt (förut 0,5 s + rampen)
 			m_rad_now = -1.0;
 			m_is_active = false;
 			reset_state();
@@ -1200,6 +1259,18 @@ static bool add_point(ROUTE_POINT *p, bool first) {
 		return false;
 	}
 
+	// 30.33 (granskningen H4): full rutt. Platsen före m_point_now håller "föregående
+	// punkt" (och med upprepade rutter banans sista punkt), så högst AP_ROUTE_SIZE - 1
+	// punkter. Förut slog bufferten runt tyst och skrev över början av rutten.
+	int plats_fore = m_point_now - 1;
+	if (plats_fore < 0) {
+		plats_fore += AP_ROUTE_SIZE;
+	}
+	if (m_point_last == plats_fore) {
+		m_rutt_full = true;
+		return false;
+	}
+
 	if (first) {
 		m_point_rx_prev = *p;
 		m_point_rx_prev_set = true;
@@ -1233,6 +1304,7 @@ static bool add_point(ROUTE_POINT *p, bool first) {
 
 static void clear_route(void) {
 	m_is_active = false;
+	m_rutt_full = false;
 	m_has_prev_point = false;
 	m_point_now = 0;
 	m_point_last = 0;
@@ -1347,4 +1419,19 @@ static void terminal_forutse(int argc, const char **argv) {
 		}
 	}
 	commands_printf("Forutseende: %.2f s (standard %.2f s)\n", (double)m_forutse_s, (double)AP_FORUTSE_STANDARD);
+}
+
+static void terminal_gpsvakt(int argc, const char **argv) {
+	if (argc == 2) {
+		if (strcmp(argv[1], "0") == 0) {
+			m_gps_vakt = false;
+		} else if (strcmp(argv[1], "1") == 0) {
+			m_gps_vakt = true;
+		} else {
+			commands_printf("Ogiltigt: 0 eller 1\n");
+			return;
+		}
+	}
+	commands_printf("GPS-vakt: %s (senaste GPS-position for %u ms sedan). Bara i RAM, pa efter omstart.\n",
+			m_gps_vakt ? "PA" : "AV - autopiloten kor aven utan GPS", (unsigned int)pos_ms_sedan_gps());
 }

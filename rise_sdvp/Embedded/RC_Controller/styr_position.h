@@ -27,5 +27,8 @@ bool styrpos_set_autocentrering(bool on);
 bool styrpos_command(int vesc_id, float magnitude);
 // Samma, men målet direkt i grader (+ = höger), t.ex. från autopiloten.
 bool styrpos_target_deg(int vesc_id, float deg);
+// 30.33: autopilotens mål (eget, mindre dödband) och nödstopp (styrmotorn stilla tills nytt mål)
+bool styrpos_ap_target_deg(int vesc_id, float deg);
+void styrpos_nodstopp(void);
 
 #endif /* STYR_POSITION_H_ */

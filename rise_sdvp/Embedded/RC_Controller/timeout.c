@@ -37,13 +37,22 @@ static THD_FUNCTION(timeout_thread, arg);
 /**
  * Heartbeat i inställningarna (heartbeat_maxtime) är i sekunder, som i
  * RControlStation ("s"). Förut användes talet direkt som millisekunder, så
- * standardvärdet 3 gav 3 ms och stängde av autopiloten hela tiden. 0 = av.
+ * standardvärdet 3 gav 3 ms och stängde av autopiloten hela tiden.
+ *
+ * 31.5 (riskanalysen F3, åtgärd A4 2026-12-05): tiden hålls inom 0,5–3 s och vakten
+ * kan inte längre stängas av. 0 (förut "av"), negativt eller trasigt ger grundvärdet
+ * 1,0 s. Golvet är 0,5 s eftersom RControlStation och robotd skickar CMD_HEARTBEAT var
+ * 300:e ms. Inställningen sparas som den skrivits; det är tiden som används som begränsas.
  */
 systime_t timeout_heartbeat_ms(float seconds) {
-	if (!(seconds > 0.0)) {
-		return 0;
+	if (isnan(seconds) || seconds <= 0.0f) {
+		seconds = 1.0f;
+	} else if (seconds < 0.5f) {
+		seconds = 0.5f;
+	} else if (seconds > 3.0f) {
+		seconds = 3.0f;
 	}
-	return (systime_t)(seconds * 1000.0);
+	return (systime_t)(seconds * 1000.0f + 0.5f);
 }
 
 void timeout_init(void) {
@@ -84,20 +93,25 @@ static THD_FUNCTION(timeout_thread, arg) {
 
 	for(;;) {
 		if (m_timeout_msec != 0 && chVTTimeElapsedSinceX(m_last_update_time) > MS2ST(m_timeout_msec)) {
-#if MAIN_MODE == MAIN_MODE_vehicle
+#if MAIN_MODE == MAIN_MODE_VEHICLE
 			if (!m_has_timeout) {
 				// Firmware 30.25: när heartbeat löser ut nollas även manuell gas
-				// och vändning, som vid nödstopp (förut stängdes bara autopiloten
-				// av och resten lämnades åt VESC:ernas egen timeout).
-				motor_rc_adv(ACT_NR_FART, 0.0);
-				motor_rc_adv(ACT_NR_VANDNING, 0.0);
-				motor_stop();
-				commands_printf("Heartbeat: inga kommandon på %u ms, gas nollad och autopilot av",
-						(unsigned int)m_timeout_msec);
+				// och vändning, som vid nödstopp. 30.33 (granskningen H2/M2): samma
+				// direkta stopp som nödstoppet (motor_nodstopp: vändning, sidor utan ramp,
+				// styrmotorn), och bromsen går till båda drivmotorerna under lås i stället
+				// för till den VESC som råkade vara vald (bara en sida bromsade: gir).
+				// Utskriften bara när något körde (robotd i vila skickar dosans nolla en
+				// gång per sekund, och heartbeat kan då slå till utan att något körde).
+				const bool korde = autopilot_is_active() || motor_kor();
+				motor_nodstopp();
+				if (korde) {
+					commands_printf("Heartbeat: inga förarkommandon på %u ms, allt stoppat och autopilot av",
+							(unsigned int)m_timeout_msec);
+				}
 			}
 			autopilot_set_active(false);
 			if (!main_config.vehicle.disable_motor && fabsf(pos_get_speed() * 3.6) > 2.0) {
-				bldc_interface_set_current_brake(m_timeout_brake_current);
+				motor_broms(m_timeout_brake_current);
 			}
 #endif
 			m_has_timeout = true;

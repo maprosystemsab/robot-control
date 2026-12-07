@@ -191,6 +191,13 @@ void Packet::processData(QByteArray data)
 
         case 3:
             mPayloadLength |= (unsigned int)rx_data;
+            // Längdtak (granskningen 2026-11-24, L-C4): ett trasigt längdfält kunde låta
+            // bufferten växa till 16 MB. RControlStations största paket (inställningar,
+            // banbitar) är några kB. Längd 0 hade aldrig gått vidare heller.
+            if (mPayloadLength == 0 || mPayloadLength > 16384) {
+                mRxState = 0;
+                break;
+            }
             mRxState++;
             mRxTimer = mByteTimeout;
             break;
