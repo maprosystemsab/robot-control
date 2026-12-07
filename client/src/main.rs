@@ -12,6 +12,7 @@
 // Windows: ett fönsterprogram, utan svart konsolruta bakom.
 #![cfg_attr(windows, windows_subsystem = "windows")]
 
+mod ateranslutning;
 mod firmware;
 mod gamepad;
 mod hud;
@@ -120,6 +121,10 @@ struct App {
     /// Visas på anslutningsskärmen efter en nekad/avbruten anslutning
     /// (Fel 5 — syntes tidigare ingenstans i UI:t).
     connect_error: Option<String>,
+    /// Robotens adress för den senaste anslutningen (återanslutningen använder den).
+    mal: Option<String>,
+    /// Återanslutning när en uppkopplad länk bryts (ateranslutning.rs).
+    ateranslutning: ateranslutning::Ateranslutning,
     driving_mode: DrivingMode,
     /// Kameraströmmen (egen TCP-anslutning + egen tråd, se video.rs).
     video: video::VideoReceiver,
@@ -170,6 +175,8 @@ impl App {
             robot_port: 9000,
             pending_target: None,
             connect_error: None,
+            mal: None,
+            ateranslutning: ateranslutning::Ateranslutning::default(),
             driving_mode: DrivingMode::Cam,
             video: video::VideoReceiver::new(),
             video_port: 9001,
@@ -213,6 +220,18 @@ impl eframe::App for App {
         // nätverksuppgiften fastnar på `send().await`.
         self.net.poll_updates();
 
+        let lage = match self.net.state {
+            ConnectionState::ConnectedAsDriver | ConnectionState::ConnectedAsViewer => ateranslutning::Lage::Ansluten,
+            ConnectionState::Connecting => ateranslutning::Lage::Ansluter,
+            ConnectionState::Disconnected => ateranslutning::Lage::Bruten,
+            ConnectionState::Denied => ateranslutning::Lage::Nekad,
+        };
+        let atgard = if matches!(self.screen, Screen::Connect) {
+            ateranslutning::Atgard::Vanta
+        } else {
+            self.ateranslutning.steg(lage, self.mal.as_deref(), Instant::now())
+        };
+        let ateransluter = self.ateranslutning.pagar(Instant::now()).is_some();
         match self.net.state {
             ConnectionState::ConnectedAsDriver | ConnectionState::ConnectedAsViewer => {
                 // Fel 6: robotnamnet sparas i listan först nu, vid bekräftat
@@ -226,23 +245,58 @@ impl eframe::App for App {
                 self.connect_error = None;
             }
             ConnectionState::Denied | ConnectionState::Disconnected => {
-                // Fel 5: nekad/avbruten anslutning gav tidigare ingen
-                // återkoppling i UI:t alls — fastnade på körskärmen utan
-                // text. Nu: tillbaka till anslutningsskärmen med orsaken.
-                if !matches!(self.screen, Screen::Connect) {
+                if let ateranslutning::Atgard::Forsok(mal) = &atgard {
+                    // Länken var uppe och bröts: försök igen med samma robot. AKTIVERA är av,
+                    // roboten kör inte förrän föraren aktiverar igen. Videon återansluter själv.
+                    self.activated = false;
+                    self.net.connect(&self.rt_handle, mal.clone(), self.robot_port, false, None);
+                } else if ateransluter {
+                    // Väntar till nästa försök; körskärmen ligger kvar med rutan "Återansluter".
+                    self.activated = false;
+                } else if !matches!(self.screen, Screen::Connect) {
+                    // Fel 5: nekad/avbruten anslutning gav tidigare ingen
+                    // återkoppling i UI:t alls — fastnade på körskärmen utan
+                    // text. Nu: tillbaka till anslutningsskärmen med orsaken.
                     self.video.stop();
                     self.video_texture = None;
-                    self.connect_error = Some(
-                        self.net
-                            .deny_reason
-                            .clone()
-                            .unwrap_or_else(|| "Anslutningen bröts.".to_string()),
-                    );
+                    let orsak = self.net.deny_reason.clone().unwrap_or_else(|| "Anslutningen bröts.".to_string());
+                    self.connect_error = Some(match &atgard {
+                        ateranslutning::Atgard::GeUpp(text) if !text.is_empty() => format!("{text} ({orsak})"),
+                        _ => orsak,
+                    });
                     self.screen = Screen::Connect;
                     self.pending_target = None;
+                    self.ateranslutning.avbryt();
                 }
             }
             ConnectionState::Connecting => {}
+        }
+        if let Some((forsok, sek)) = self.ateranslutning.pagar(Instant::now()) {
+            let mut avbryt = false;
+            egui::Window::new("Återansluter")
+                .collapsible(false)
+                .resizable(false)
+                .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 60.0))
+                .show(ctx, |ui| {
+                    ui.label(format!(
+                        "Anslutningen till roboten bröts för {sek} s sedan. Återansluter (försök {forsok})…"
+                    ));
+                    if let Some(orsak) = &self.net.deny_reason {
+                        ui.label(egui::RichText::new(orsak).small().weak());
+                    }
+                    ui.label("Roboten står still. Slå på AKTIVERA igen när anslutningen är tillbaka.");
+                    if ui.button("Avbryt").clicked() {
+                        avbryt = true;
+                    }
+                });
+            if avbryt {
+                self.ateranslutning.avbryt();
+                self.video.stop();
+                self.video_texture = None;
+                self.connect_error = Some("Återanslutningen avbröts.".to_string());
+                self.screen = Screen::Connect;
+                self.pending_target = None;
+            }
         }
 
         // Uppdateringen hör till anslutningsskärmen: med en robot ansluten avbryts en pågående
@@ -397,6 +451,8 @@ impl App {
         let target = self.robotnamn.adress_for(&target).unwrap_or_else(|| target.trim().to_string());
         self.connect_error = None;
         self.pending_target = Some(target.clone());
+        self.mal = Some(target.clone());
+        self.ateranslutning.avbryt();
         // Alltid CAM som startläge vid varje ny anslutning — medvetet
         // vald standard, minns inte senast använda läget (spec-diskussion
         // 2026-09-19).
