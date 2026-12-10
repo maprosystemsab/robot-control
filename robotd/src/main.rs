@@ -12,6 +12,8 @@ mod ramp;
 mod robotprogram;
 mod router;
 mod serial_bridge;
+mod styrvinkel;
+mod styrvinkel_text;
 mod server;
 mod systemd_vakt;
 mod video;
@@ -106,6 +108,8 @@ async fn main() {
     // När robotd ska avsluta sig för att den nya versionen ska starta (eller för att roboten
     // gått tillbaka till den förra): tiden då det upptäcktes.
     let mut avslutas_sedan: Option<Instant> = None;
+    // Kalibreringen av vinkelgivaren (styrvinkeln) från Robotstyrning, se styrvinkel.rs.
+    let styrvinkel_lage = styrvinkel::Lage::default();
     let link = match cfg.car_client_addr.parse() {
         Ok(addr) => Some(car_client_link::spawn(
             car_client_link::LinkParams {
@@ -115,6 +119,7 @@ async fn main() {
                 steering_activity: cfg.drive.steering_activity,
                 pivot_activity: cfg.drive.pivot_activity,
                 steering_sensor: cfg.vehicle.steering_sensor,
+                styrvinkel: styrvinkel_lage.clone(),
             },
             lank_onskas,
         )),
@@ -392,6 +397,12 @@ async fn main() {
                     );
 
                     status.estop = estop_state.map(|s| s.as_str().to_string());
+                    // Kalibreringen av vinkelgivaren: avslutas av sig själv efter för lång tid.
+                    if styrvinkel_lage.for_lange(tokio::time::Instant::now()) {
+                        styrvinkel_lage.avsluta_tyst(&l.config, "den har pågått för länge");
+                    }
+                    status.styrvinkel = Some(relay_protocol::StyrvinkelStatus { pagar: styrvinkel_lage.pagar() });
+                    status.steering_mv = telemetry.steering_mv.filter(|_| status.steering_deg.is_some());
                     if let Some((gas, text)) = lidar::read_stopp() {
                         status.lidar_gas = Some(gas);
                         status.lidar_text = text;
@@ -590,6 +601,31 @@ async fn main() {
                         let _ = respond_to.send(RobotMessage::VescTestSpin { can_id, ok: false, message: relay_protocol::firmware::TEXT_UPPDATERING_PAGAR.to_string() }).await;
                     }
                     RobotRequest::SetAutocenter { .. } if fw_pagar() => {}
+                    RobotRequest::Styrvinkel { kommando, respond_to } if fw_pagar() => {
+                        let _ = respond_to.send(RobotMessage::Styrvinkel(styrvinkel::svar(kommando, false, relay_protocol::firmware::TEXT_UPPDATERING_PAGAR))).await;
+                    }
+                    // Kalibreringens steg kräver att roboten står still: ingen gas och ingen fart.
+                    // Spaken får vara utslagen (föraren håller hjulen i ändläget med den).
+                    RobotRequest::Styrvinkel { kommando, respond_to } if styrvinkel::kraver_stilla(kommando)
+                        && (throttle_ramp.current() != 0.0
+                            || target_pivot
+                            || link.as_ref().is_some_and(|l| l.telemetry.borrow().board.is_some_and(|b| b.speed_ms.abs() > 0.05))) =>
+                    {
+                        let _ = respond_to.send(RobotMessage::Styrvinkel(styrvinkel::svar(kommando, false, styrvinkel::TEXT_STA_STILLA))).await;
+                    }
+                    RobotRequest::Styrvinkel { kommando, respond_to } => match link.as_ref() {
+                        Some(l) => {
+                            let config = l.config.clone();
+                            let lage = styrvinkel_lage.clone();
+                            tokio::spawn(async move {
+                                let svar = styrvinkel::utfor(kommando, config, lage).await;
+                                let _ = respond_to.send(RobotMessage::Styrvinkel(svar)).await;
+                            });
+                        }
+                        None => {
+                            let _ = respond_to.send(RobotMessage::Styrvinkel(styrvinkel::svar(kommando, false, "Ingen länk till styrkortet."))).await;
+                        }
+                    },
                     // Skanningen pingar VESC:arna genom styrkortet: inte heller den under uppdateringen.
                     // Den tomma listan gör att Inställningar inte står kvar i "Skannar...".
                     RobotRequest::ScanVescBus { respond_to } if fw_pagar() => {

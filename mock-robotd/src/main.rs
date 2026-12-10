@@ -141,6 +141,9 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
         ],
     });
     let mut status_tick = tokio::time::interval(Duration::from_millis(500));
+    // Låtsas-vinkelgivaren: kalibreringen (rakt fram, höger, vänster i mV) och om den pågår.
+    let mut vinkel_kal = (2500.0_f32, 3700.0_f32, 1300.0_f32);
+    let mut styrvinkel_pagar = false;
 
     const STALE_TIMEOUT: Duration = Duration::from_secs(5);
     let mut last_msg_at = Instant::now();
@@ -200,6 +203,8 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                     ..Default::default()
                 };
                 let mut status = status;
+                status.steering_mv = Some(2500.0 + steering * 25.0 * 40.0);
+                status.styrvinkel = Some(relay_protocol::StyrvinkelStatus { pagar: styrvinkel_pagar });
                 if let Some(f) = &state.firmware {
                     status.firmware = Some(f.uppdaterare.status());
                     if f.uppdaterare.pagar() {
@@ -300,6 +305,53 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                                     println!("Firmware: gjordes inte: {text}");
                                     let _ = send(&mut ws_tx, &RobotMessage::FirmwareSvar { ok: false, text }).await;
                                 }
+                            }
+                            Ok(ClientMessage::Styrvinkel(kommando)) => {
+                                use relay_protocol::StyrvinkelKommando as K;
+                                println!("Vinkelgivaren: {kommando:?} (påhittat).");
+                                // Givaren följer spaken: 25° vid fullt utslag, 40 mV per grad.
+                                let mv = (2500.0 + *state.latest_steering.lock().await * 25.0 * 40.0).round();
+                                let (ok, text) = match kommando {
+                                    _ if !is_driver => (false, "Bara den som kör roboten kan kalibrera vinkelgivaren.".to_string()),
+                                    K::RaktFram | K::FulltHoger | K::FulltVanster if !styrvinkel_pagar => (false, "Börja kalibreringen först.".to_string()),
+                                    K::Borja => {
+                                        styrvinkel_pagar = true;
+                                        (true, "Kalibreringen har börjat (påhittat).".to_string())
+                                    }
+                                    K::RaktFram => {
+                                        vinkel_kal.0 = mv;
+                                        (true, format!("Vinkelgivaren kalibrerad: rakt fram = {mv:.0} mV. Sparat i styrkortet."))
+                                    }
+                                    K::FulltHoger | K::FulltVanster if (mv - vinkel_kal.0).abs() <= 50.0 => {
+                                        (false, format!("Hjulen står nästan rakt ({mv:.0} mV, rakt fram {:.0} mV). Styr fullt åt sidan och försök igen.", vinkel_kal.0))
+                                    }
+                                    K::FulltHoger => {
+                                        vinkel_kal.1 = mv;
+                                        (true, format!("Vinkelgivaren kalibrerad: fullt höger = {mv:.0} mV (30 grader). Sparat i styrkortet."))
+                                    }
+                                    K::FulltVanster => {
+                                        vinkel_kal.2 = mv;
+                                        (true, format!("Vinkelgivaren kalibrerad: fullt vänster = {mv:.0} mV (-30 grader). Sparat i styrkortet."))
+                                    }
+                                    K::Avsluta => {
+                                        styrvinkel_pagar = false;
+                                        (true, "Klart: autocentreringen gäller igen.".to_string())
+                                    }
+                                    K::Las => (true, format!("Avläst: {mv:.0} mV.")),
+                                };
+                                let (c, r, l) = vinkel_kal;
+                                let vinkel_deg = if (mv - c) * (r - c) >= 0.0 { (mv - c) / (r - c) * 30.0 } else { -(mv - c) / (l - c) * 30.0 };
+                                let avlasning = relay_protocol::StyrvinkelAvlasning {
+                                    mv,
+                                    vinkel_deg,
+                                    givare_ok: true,
+                                    rakt_fram_mv: c,
+                                    hoger_mv: Some(r),
+                                    vanster_mv: Some(l),
+                                    rad: String::new(),
+                                };
+                                let svar = relay_protocol::StyrvinkelSvar { kommando, ok, text, avlasning: Some(avlasning), ingen_givare: false };
+                                let _ = send(&mut ws_tx, &RobotMessage::Styrvinkel(svar)).await;
                             }
                             Ok(ClientMessage::Control(_)) => {
                                 println!("Icke-förare försökte skicka Control, ignoreras.");

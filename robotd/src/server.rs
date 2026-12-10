@@ -72,6 +72,8 @@ pub enum RobotRequest {
     Firmware { kommando: relay_protocol::firmware::FirmwareKommando, respond_to: mpsc::Sender<RobotMessage> },
     /// Robotens eget program: sök ny version, uppdatera. Bara förare.
     Program { kommando: relay_protocol::firmware::ProgramKommando, respond_to: mpsc::Sender<RobotMessage> },
+    /// Kalibreringen av vinkelgivaren (styrvinkeln). Bara förare. Svar: `RobotMessage::Styrvinkel`.
+    Styrvinkel { kommando: relay_protocol::StyrvinkelKommando, respond_to: mpsc::Sender<RobotMessage> },
 }
 
 pub struct ServerHandles {
@@ -387,6 +389,12 @@ async fn handle_socket(
                             }
                             Ok(ClientMessage::Program(_)) => {
                                 let _ = out_tx.send(RobotMessage::ProgramSvar { ok: false, text: "Bara den som kör roboten kan uppdatera robotens program.".into() }).await;
+                            }
+                            Ok(ClientMessage::Styrvinkel(kommando)) if is_driver => {
+                                let _ = state.request_tx.send(RobotRequest::Styrvinkel { kommando, respond_to: out_tx.clone() }).await;
+                            }
+                            Ok(ClientMessage::Styrvinkel(kommando)) => {
+                                let _ = out_tx.send(RobotMessage::Styrvinkel(crate::styrvinkel::svar(kommando, false, "Bara den som kör roboten kan kalibrera vinkelgivaren."))).await;
                             }
                             Ok(ClientMessage::ListDriveLogs) => {
                                 let _ = state.request_tx.send(RobotRequest::ListDriveLogs {

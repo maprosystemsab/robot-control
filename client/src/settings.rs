@@ -130,6 +130,8 @@ pub struct SettingsView {
     program: crate::robotprogram::ProgramVy,
     /// Robotens nej på en begäran om robotens program.
     program_msg: Option<String>,
+    /// Kalibreringen av vinkelgivaren. Stegen görs i en ruta på körskärmen (main.rs).
+    pub styrvinkel: crate::styrvinkel::StyrvinkelVy,
 }
 
 impl SettingsView {
@@ -151,6 +153,7 @@ impl SettingsView {
             firmware_msg: None,
             program: Default::default(),
             program_msg: None,
+            styrvinkel: Default::default(),
         }
     }
 
@@ -294,6 +297,11 @@ impl SettingsView {
 
                 ui.add_space(16.0);
                 self.draw_actuators(ui, net);
+                ui.add_space(16.0);
+                ui.separator();
+                if self.styrvinkel.draw_installningar(ui, net) {
+                    on_close();
+                }
             });
         });
     }

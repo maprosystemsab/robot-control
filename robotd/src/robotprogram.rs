@@ -209,6 +209,9 @@ pub fn sparra_under_bytet(req: RobotRequest, sparrat: bool) -> Option<RobotReque
         // STOPP går alltid fram, även medan programmet byts.
         req @ RobotRequest::Stopp => return Some(req),
         req @ RobotRequest::SetAutocenter { on: false } => return Some(req),
+        // Avläsningen och avslutet av vinkelgivarens kalibrering (autocentreringen tillbaka) går igenom.
+        req @ RobotRequest::Styrvinkel { kommando: relay_protocol::StyrvinkelKommando::Las | relay_protocol::StyrvinkelKommando::Avsluta, .. } => return Some(req),
+        RobotRequest::Styrvinkel { kommando, respond_to } => (respond_to, RobotMessage::Styrvinkel(crate::styrvinkel::svar(kommando, false, text()))),
         RobotRequest::SetAutocenter { .. } => return None,
         req @ (RobotRequest::ReadActuators { .. } | RobotRequest::ListDriveLogs { .. } | RobotRequest::GetDriveLog { .. } | RobotRequest::Firmware { kommando: FirmwareKommando::Sok, .. } | RobotRequest::Program { .. }) => return Some(req),
     };
@@ -261,6 +264,8 @@ mod tester {
             // Granskningen 2026-12-04b (fynd 6): skyddades förut bara av en upp till 5 s gammal lägesbild.
             ("uppdatera styrkortet", Box::new(|| RobotRequest::Firmware { kommando: relay_protocol::firmware::FirmwareKommando::Uppdatera { version: "30.29".into() }, respond_to: t() })),
             ("återställa styrkortet", Box::new(|| RobotRequest::Firmware { kommando: relay_protocol::firmware::FirmwareKommando::Aterstall, respond_to: t() })),
+            ("börja kalibrera vinkelgivaren", Box::new(|| RobotRequest::Styrvinkel { kommando: relay_protocol::StyrvinkelKommando::Borja, respond_to: t() })),
+            ("kalibrera vinkelgivaren", Box::new(|| RobotRequest::Styrvinkel { kommando: relay_protocol::StyrvinkelKommando::FulltHoger, respond_to: t() })),
         ];
         for (namn, gor) in &vagras {
             // Utan spärr görs allt som vanligt, och ingenting svaras härifrån.
@@ -271,6 +276,7 @@ mod tester {
             let text = match rx.try_recv() {
                 Ok(RobotMessage::VescTestSpin { can_id: 28, ok: false, message }) => message,
                 Ok(RobotMessage::ActuatorError(text)) | Ok(RobotMessage::ProgramSvar { ok: false, text }) | Ok(RobotMessage::FirmwareSvar { ok: false, text }) => text,
+                Ok(RobotMessage::Styrvinkel(relay_protocol::StyrvinkelSvar { ok: false, text, .. })) => text,
                 annat => panic!("{namn}: {annat:?}"),
             };
             assert_eq!(text, TEXT_PROGRAM_BYTS, "{namn}");
@@ -293,6 +299,8 @@ mod tester {
             ("en körlogg", Box::new(|| RobotRequest::GetDriveLog { name: "a.csv".into(), respond_to: t() })),
             ("söka nytt program", Box::new(|| RobotRequest::Program { kommando: relay_protocol::firmware::ProgramKommando::Sok, respond_to: t() })),
             ("söka ny firmware", Box::new(|| RobotRequest::Firmware { kommando: relay_protocol::firmware::FirmwareKommando::Sok, respond_to: t() })),
+            ("läsa vinkelgivaren", Box::new(|| RobotRequest::Styrvinkel { kommando: relay_protocol::StyrvinkelKommando::Las, respond_to: t() })),
+            ("avsluta kalibreringen av vinkelgivaren", Box::new(|| RobotRequest::Styrvinkel { kommando: relay_protocol::StyrvinkelKommando::Avsluta, respond_to: t() })),
         ];
         for (namn, gor) in &gar_igenom {
             assert!(sparra_under_bytet(gor(), true).is_some(), "{namn} ska gå igenom också under bytet");

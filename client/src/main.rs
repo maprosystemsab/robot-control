@@ -18,6 +18,7 @@ mod gamepad;
 mod hud;
 mod net;
 mod settings;
+mod styrvinkel;
 mod video;
 mod guide;
 mod lidarvy;
@@ -532,6 +533,8 @@ impl App {
         let pivot_now = cmd.pivot;
         let pivot_dir = gp_state.steering;
         self.net.send_control(cmd);
+        // Kalibreringen av vinkelgivaren: stegen görs här, där dosan styr.
+        self.settings.styrvinkel.draw_fonster(ctx, &mut self.net, self.activated);
 
         let border = self.border_color();
 

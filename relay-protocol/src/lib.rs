@@ -81,6 +81,110 @@ pub enum ClientMessage {
     /// `RobotMessage::ProgramSvar`. Skickas bara till en robotd som har fältet i sin status
     /// (äldre robotd känner inte till meddelandet).
     Program(firmware::ProgramKommando),
+    /// Kalibrering av vinkelgivaren i styrkortet (rakt fram, fullt höger, fullt vänster), som
+    /// förut bara gick i RControlStations terminal. Bara föraren, roboten stilla.
+    /// Svar: `RobotMessage::Styrvinkel`. Skickas bara till en robotd som har
+    /// `StatusUpdate::styrvinkel` i sin status (äldre robotd känner inte till meddelandet).
+    Styrvinkel(StyrvinkelKommando),
+}
+
+/// Ett steg i kalibreringen av vinkelgivaren (`ClientMessage::Styrvinkel`). Föraren styr
+/// hjulen med dosan; robotd skickar bara styrkortets terminalkommando och läser av.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum StyrvinkelKommando {
+    /// Läs av givaren (styrkortets `vinkel`). Ändrar ingenting.
+    Las,
+    /// Börja: spaken styr styrmotorn direkt (`styrlage duty`, bara i kortets minne) så att
+    /// hjulen går att ställa i ändlägena. Kontrollerar först att kortet har en vinkelgivare.
+    Borja,
+    /// Hjulen står rakt fram nu (`vinkel_noll`). Sparas i styrkortet.
+    RaktFram,
+    /// Hjulen står fullt åt höger nu (`vinkel_hoger`). Sparas i styrkortet.
+    FulltHoger,
+    /// Hjulen står fullt åt vänster nu (`vinkel_vanster`). Sparas i styrkortet.
+    FulltVanster,
+    /// Klar eller avbryt: autocentreringen gäller igen (`styrlage vinkel`) och givaren läses av.
+    Avsluta,
+}
+
+impl StyrvinkelKommando {
+    /// Styrkortets terminalrad som sparar steget, om steget sparar något.
+    pub fn terminalrad(self) -> Option<&'static str> {
+        match self {
+            StyrvinkelKommando::RaktFram => Some("vinkel_noll"),
+            StyrvinkelKommando::FulltHoger => Some("vinkel_hoger"),
+            StyrvinkelKommando::FulltVanster => Some("vinkel_vanster"),
+            _ => None,
+        }
+    }
+}
+
+/// Svaret på `ClientMessage::Styrvinkel`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StyrvinkelSvar {
+    pub kommando: StyrvinkelKommando,
+    /// Steget gick igenom (för ett kalibreringssteg: styrkortet sparade värdet).
+    pub ok: bool,
+    /// Styrkortets svar eller orsaken, i klartext.
+    pub text: String,
+    /// Givaren avläst efteråt (styrkortets `vinkel`). `None` = inget svar.
+    #[serde(default)]
+    pub avlasning: Option<StyrvinkelAvlasning>,
+    /// Styrkortet har ingen vinkelgivare (svarar inte på `vinkel`).
+    #[serde(default)]
+    pub ingen_givare: bool,
+}
+
+/// Styrkortets avläsning av vinkelgivaren (svaret på terminalkommandot `vinkel`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StyrvinkelAvlasning {
+    /// Givarens spänning (mV).
+    pub mv: f32,
+    /// Vinkeln som styrkortet räknar den, med kortets tecken: positiv = höger.
+    pub vinkel_deg: f32,
+    /// Givaren svarar (magnet och kabel).
+    pub givare_ok: bool,
+    /// Kalibrerat rakt fram (mV).
+    pub rakt_fram_mv: f32,
+    /// Kalibrerat fullt höger och fullt vänster (mV). `None` = inte kalibrerat.
+    #[serde(default)]
+    pub hoger_mv: Option<f32>,
+    #[serde(default)]
+    pub vanster_mv: Option<f32>,
+    /// Hela raden från styrkortet.
+    pub rad: String,
+}
+
+impl StyrvinkelAvlasning {
+    /// Alla tre lägena är kalibrerade.
+    pub fn kalibrerad(&self) -> bool {
+        self.hoger_mv.is_some() && self.vanster_mv.is_some()
+    }
+
+    /// Vinkeln i ord, t.ex. "3,2° höger", "1,0° vänster" eller "0,0° rakt fram".
+    pub fn vinkel_text(&self) -> String {
+        vinkel_i_ord(self.vinkel_deg)
+    }
+}
+
+/// En vinkel med styrkortets tecken (positiv = höger) i ord, t.ex. "3,2° höger".
+pub fn vinkel_i_ord(deg: f32) -> String {
+    let tal = format!("{:.1}", deg.abs()).replace('.', ",");
+    if deg.abs() < 0.05 {
+        format!("{tal}° rakt fram")
+    } else if deg > 0.0 {
+        format!("{tal}° höger")
+    } else {
+        format!("{tal}° vänster")
+    }
+}
+
+/// Kalibreringen av vinkelgivaren i statusen: finns fältet kan robotd ta emot
+/// `ClientMessage::Styrvinkel`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct StyrvinkelStatus {
+    /// Kalibreringen pågår: spaken styr styrmotorn direkt (autocentreringen tillfälligt av).
+    pub pagar: bool,
 }
 
 /// Firmwareuppdateringens meddelanden (gemensamma med SentinAnt, se `robotuppdatering`).
@@ -118,6 +222,9 @@ pub enum RobotMessage {
     /// Svar på `ClientMessage::Program` när roboten inte gör det som begärdes, med orsaken.
     /// Skickas bara som svar på det meddelandet, alltså bara till klienter som känner till det.
     ProgramSvar { ok: bool, text: String },
+    /// Svar på `ClientMessage::Styrvinkel` (kalibreringen av vinkelgivaren). Skickas bara som
+    /// svar på det meddelandet, alltså bara till klienter som känner till det.
+    Styrvinkel(StyrvinkelSvar),
 }
 
 /// En aktuator på styrkortet: vilken motor som styrs av vilken aktivitet.
@@ -273,6 +380,13 @@ pub struct StatusUpdate {
     /// är stoppklient och härifrån går bara STOPP fram ([`ClientMessage::Stopp`]).
     #[serde(default)]
     pub stoppkanal: bool,
+    /// Vinkelgivarens spänning (mV) ur samma svar som `steering_deg` (`vinkel`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steering_mv: Option<f32>,
+    /// Kalibreringen av vinkelgivaren. `Some` = robotd tar emot `ClientMessage::Styrvinkel`
+    /// (`None` = äldre robotd).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub styrvinkel: Option<StyrvinkelStatus>,
 }
 
 /// Lidarns vy ovanifrån i robotens koordinater (x framåt, y åt vänster, meter).

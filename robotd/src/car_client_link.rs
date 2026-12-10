@@ -142,6 +142,8 @@ pub struct Telemetry {
     pub steering: Option<(f32, bool)>,
     /// Autocentreringens läge ur samma svar (firmware 30.18), se `StatusUpdate::autocenter`.
     pub autocenter: Option<u8>,
+    /// Vinkelgivarens spänning (mV) ur samma svar.
+    pub steering_mv: Option<f32>,
     /// Senaste GPS-positionen (ur styrkortets NMEA-rader) och när den kom.
     pub gps: Option<(vesc_can::GpsPosition, Instant)>,
     /// När paket 143 (nödstoppet) senast kom med läge 0, 1, 2 och 3 eller högre. Två källor
@@ -225,6 +227,9 @@ pub enum ConfigRequest {
     TestSpin(u8, oneshot::Sender<Result<(), String>>),
     /// Terminalkommando utan svar (t.ex. `autocentrering pa`).
     Terminal(String),
+    /// Terminalkommando och kortets svar: den första utskriften (`CMD_PRINTF`) som `svar`
+    /// känner igen. `Ok(None)` = inget sådant svar inom tiden (kalibreringen av vinkelgivaren).
+    TerminalSvar { rad: String, svar: fn(&str) -> bool, svara: oneshot::Sender<Result<Option<String>, String>> },
     /// ÅTERSTÄLL efter ett nödstopp (A1): `[id][76][1]`, som släpper spärren i Car_Client och
     /// firmwaren. Inget svar.
     Aterstall,
@@ -253,6 +258,9 @@ impl ConfigRequest {
             ConfigRequest::Terminal(cmd) => {
                 tracing::warn!("Terminalkommandot `{cmd}` skickades inte: {why}");
             }
+            ConfigRequest::TerminalSvar { svara, .. } => {
+                let _ = svara.send(Err(why.to_string()));
+            }
             ConfigRequest::Aterstall => {
                 tracing::warn!("ÅTERSTÄLL (76) skickades inte: {why}");
             }
@@ -264,6 +272,9 @@ impl ConfigRequest {
 }
 
 const CONFIG_TIMEOUT: Duration = Duration::from_secs(3);
+/// Så länge väntas på kortets svar på en terminalrad (`ConfigRequest::TerminalSvar`).
+/// Kortet svarar direkt; vägen går genom Car_Client och kalibreringen skriver till flashminnet.
+const TERMINAL_SVAR_TIMEOUT: Duration = Duration::from_millis(2500);
 /// Styrkortet sparar i sitt EEPROM innan det kvitterar — ge det tid.
 const CONFIG_WRITE_TIMEOUT: Duration = Duration::from_secs(8);
 
@@ -302,7 +313,7 @@ pub struct LinkHandle {
     pub telemetry: watch::Receiver<Telemetry>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct LinkParams {
     pub addr: SocketAddr,
     pub car_id: u8,
@@ -311,6 +322,9 @@ pub struct LinkParams {
     pub pivot_activity: u8,
     /// Fråga styrkortet om styrvinkeln (`vinkel`) en gång per sekund.
     pub steering_sensor: bool,
+    /// Kalibreringen av vinkelgivaren: pågår den när anslutningen släpps (sista klienten
+    /// borta) sätts autocentreringen tillbaka först (`styrlage vinkel`).
+    pub styrvinkel: crate::styrvinkel::Lage,
 }
 
 /// Svarar firmwaren inte på `vinkel` efter så många frågor (saknar vinkelgivare)
@@ -511,6 +525,12 @@ async fn session(
                     // Lämna motorerna i vila innan anslutningen släpps.
                     link.send_raw_payload(&vesc_can::make_rc_control_adv(p.car_id, p.speed_activity, 0.0)).await?;
                     link.send_raw_payload(&vesc_can::make_rc_control_adv(p.car_id, p.steering_activity, 0.0)).await?;
+                    // Föraren gick mitt i kalibreringen av vinkelgivaren: autocentreringen tillbaka,
+                    // så att nästa förare (eller RControlStation) inte får spaken som duty.
+                    if p.styrvinkel.ta_bort() {
+                        tracing::warn!("Kalibreringen av vinkelgivaren avslutas: ingen klient ansluten. Autocentreringen gäller igen.");
+                        link.send_raw_payload(&vesc_can::make_terminal_cmd(p.car_id, crate::styrvinkel_text::STYRLAGE_VINKEL)).await?;
+                    }
                     return Ok(SessionEnd::Released);
                 }
             }
@@ -579,9 +599,14 @@ async fn session(
                     } else if let Some(angle) = vesc_can::parse_angle_printf(&pkt) {
                         angle_unanswered = 0;
                         let auto = vesc_can::parse_autocenter_printf(&pkt);
+                        let mv = match &pkt[..] {
+                            [_, vesc_can::CMD_PRINTF, text @ ..] => crate::styrvinkel_text::tolka_avlasning(&String::from_utf8_lossy(text)).map(|a| a.mv),
+                            _ => None,
+                        };
                         ch.telemetry.send_modify(|t| {
                             t.steering = Some(angle);
                             t.autocenter = auto;
+                            t.steering_mv = mv;
                         });
                     }
                 }
@@ -704,6 +729,21 @@ async fn handle_config(link: &mut CarClientLink, car_id: u8, req: ConfigRequest)
             tracing::info!("Terminalkommando till styrkortet: {cmd}");
             link.send_raw_payload(&vesc_can::make_terminal_cmd(car_id, &cmd)).await?;
         }
+        ConfigRequest::TerminalSvar { rad, svar, svara } => {
+            tracing::info!("Terminalkommando till styrkortet (väntar på svar): {rad}");
+            let r = request(link, &vesc_can::make_terminal_cmd(car_id, &rad), TERMINAL_SVAR_TIMEOUT, &format!("`{rad}`"), |p| {
+                let [_id, vesc_can::CMD_PRINTF, text @ ..] = p else { return None };
+                let text = String::from_utf8_lossy(text).trim().to_string();
+                svar(&text).then_some(text)
+            })
+            .await?;
+            match &r {
+                Ok(t) => tracing::info!("Styrkortet svarade: {t}"),
+                Err(e) => tracing::info!("{e}"),
+            }
+            // Inget svar inom tiden är inget fel på länken: `None`.
+            let _ = svara.send(Ok(r.ok()));
+        }
         ConfigRequest::Aterstall => {
             tracing::warn!("Nödstopp: ÅTERSTÄLL (76 med återställningsflagga) till Car_Client och styrkortet.");
             link.send_raw_payload(&vesc_can::make_aterstall(car_id)).await?;
@@ -754,7 +794,7 @@ mod tests {
     }
 
     fn params(addr: SocketAddr) -> LinkParams {
-        LinkParams { addr, car_id: 4, speed_activity: 10, steering_activity: 11, pivot_activity: 22, steering_sensor: false }
+        LinkParams { addr, car_id: 4, speed_activity: 10, steering_activity: 11, pivot_activity: 22, steering_sensor: false, styrvinkel: Default::default() }
     }
 
     #[test]
@@ -801,6 +841,44 @@ mod tests {
     }
 
     const RC: u8 = vesc_can::CMD_RC_CONTROL_ADV;
+
+    /// Kalibreringen av vinkelgivaren genom Car_Client: terminalsvaret känns igen bland andra
+    /// utskrifter, och släpps länken mitt i kalibreringen sätts autocentreringen tillbaka först.
+    #[tokio::test]
+    async fn terminalsvar_och_styrlage_vid_slapp() {
+        use crate::styrvinkel_text as sv;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (wanted_tx, wanted) = watch::channel(true);
+        let lage = crate::styrvinkel::Lage::default();
+        let h = spawn(LinkParams { styrvinkel: lage.clone(), ..params(listener.local_addr().unwrap()) }, wanted);
+        let _liv = hall_vid_liv(&h);
+        let (mut sock, _) = listener.accept().await.unwrap();
+        read_cmd(&mut sock, RC, 2).await;
+
+        let (tx, rx) = oneshot::channel();
+        h.config.send(ConfigRequest::TerminalSvar { rad: "vinkel_noll".into(), svar: sv::ar_kalibreringssvar, svara: tx }).await.unwrap();
+        let rad = read_cmd(&mut sock, vesc_can::CMD_TERMINAL_CMD, 1).await.remove(0);
+        assert_eq!(&rad[2..], b"vinkel_noll");
+        let utskrift = |t: &str| encode_packet(&[&[4u8, vesc_can::CMD_PRINTF][..], t.as_bytes()].concat());
+        sock.write_all(&utskrift("Activity 11 -> 1 actuator(s)")).await.unwrap();
+        let svar = sv::kalibreringsrad(sv::Kalibreringssvar::RaktFram(3472.0));
+        sock.write_all(&utskrift(&format!("{svar}\n"))).await.unwrap();
+        let fatt = tokio::time::timeout(Duration::from_secs(3), rx).await.unwrap().unwrap().unwrap();
+        assert_eq!(fatt.as_deref(), Some(svar.as_str()));
+
+        // Inget svar: None efter tidsgränsen, länken lever.
+        let (tx, rx) = oneshot::channel();
+        h.config.send(ConfigRequest::TerminalSvar { rad: "vinkel".into(), svar: sv::ar_avlasningssvar, svara: tx }).await.unwrap();
+        let fatt = tokio::time::timeout(Duration::from_secs(5), rx).await.unwrap().unwrap().unwrap();
+        assert_eq!(fatt, None);
+
+        // Kalibreringen pågår när sista klienten går: `styrlage vinkel` innan länken släpps.
+        lage.provsatt();
+        wanted_tx.send(false).unwrap();
+        let rader = read_cmd(&mut sock, vesc_can::CMD_TERMINAL_CMD, 2).await;
+        assert!(rader.iter().any(|r| &r[2..] == b"styrlage vinkel"), "{rader:?}");
+        assert!(!lage.pagar());
+    }
 
     /// Hela vägen mot en falsk Car_Client: nolla vid anslutning, spakvärden,
     /// direkt nolla vid stopp, skanning och telemetri på samma anslutning.

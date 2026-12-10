@@ -51,6 +51,8 @@ pub struct NetLink {
     pub firmware_reply: Option<(bool, String)>,
     /// Robotens nej på en begäran om robotens eget program (lyckades, text).
     pub program_reply: Option<(bool, String)>,
+    /// Senaste svar på kalibreringen av vinkelgivaren, plockas upp av styrvinkel.rs.
+    pub styrvinkel_svar: Option<relay_protocol::StyrvinkelSvar>,
 }
 
 /// Svar från robotd om körloggarna.
@@ -86,6 +88,7 @@ enum LinkUpdate {
     FirmwareSvar(bool, String),
     /// Roboten gjorde inte det som begärdes om sitt eget program (lyckades, text).
     ProgramSvar(bool, String),
+    Styrvinkel(relay_protocol::StyrvinkelSvar),
 }
 
 impl NetLink {
@@ -108,6 +111,7 @@ impl NetLink {
             test_spin_reply: None,
             firmware_reply: None,
             program_reply: None,
+            styrvinkel_svar: None,
         }
     }
 
@@ -164,6 +168,7 @@ impl NetLink {
                 LinkUpdate::TestSpin(id, ok, msg) => self.test_spin_reply = Some((id, ok, msg)),
                 LinkUpdate::FirmwareSvar(ok, text) => self.firmware_reply = Some((ok, text)),
                 LinkUpdate::ProgramSvar(ok, text) => self.program_reply = Some((ok, text)),
+                LinkUpdate::Styrvinkel(svar) => self.styrvinkel_svar = Some(svar),
             }
         }
     }
@@ -241,6 +246,15 @@ impl NetLink {
         if let Some(tx) = &self.request_tx {
             let _ = tx.try_send(ClientMessage::Stopp);
         }
+    }
+
+    /// Kalibreringen av vinkelgivaren. Bara till en robotd som säger att den kan det
+    /// (`StatusUpdate::styrvinkel`); annars skickas ingenting. `false` = inte skickat.
+    pub fn send_styrvinkel(&self, kommando: relay_protocol::StyrvinkelKommando) -> bool {
+        if self.last_status.as_ref().is_none_or(|s| s.styrvinkel.is_none()) {
+            return false;
+        }
+        self.request_tx.as_ref().is_some_and(|tx| tx.try_send(ClientMessage::Styrvinkel(kommando)).is_ok())
     }
 
     pub fn set_autocenter(&self, on: bool) {
@@ -369,6 +383,9 @@ async fn run_connection(
                                 }
                                 RobotMessage::ProgramSvar { ok, text } => {
                                     let _ = updates_tx.send(LinkUpdate::ProgramSvar(ok, text)).await;
+                                }
+                                RobotMessage::Styrvinkel(svar) => {
+                                    let _ = updates_tx.send(LinkUpdate::Styrvinkel(svar)).await;
                                 }
                                 RobotMessage::VescTestSpin { can_id, ok, message } => {
                                     let _ = updates_tx.send(LinkUpdate::TestSpin(can_id, ok, message)).await;
