@@ -428,7 +428,15 @@ async fn handle_socket(
                             }
                         }
                     }
-                    Some(Ok(Message::Close(_))) | None => break,
+                    // Klienten stängde själv (Logga ut skickar en stängningsram).
+                    Some(Ok(Message::Close(_))) => {
+                        tracing::info!("Klient (förare={is_driver}) loggade ut (stängde anslutningen).");
+                        break;
+                    }
+                    None => {
+                        tracing::info!("Klient (förare={is_driver}): anslutningen stängd.");
+                        break;
+                    }
                     Some(Err(e)) => {
                         tracing::warn!("websocket-fel från klient: {e}");
                         break;
@@ -443,6 +451,7 @@ async fn handle_socket(
         let mut shared = state.shared.lock().await;
         if is_driver {
             shared.driver_connected = false;
+            tracing::info!("Förarplatsen är ledig.");
         }
         shared.clients -= 1;
         state.clients_tx.send_replace(shared.clients > 0);

@@ -323,7 +323,15 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
                             }
                         }
                     }
-                    Some(Ok(Message::Close(_))) | None => break,
+                    // Klienten stängde själv (Logga ut skickar en stängningsram).
+                    Some(Ok(Message::Close(_))) => {
+                        println!("Klient (förare={is_driver}) loggade ut (stängde anslutningen).");
+                        break;
+                    }
+                    None => {
+                        println!("Klient (förare={is_driver}): anslutningen stängd.");
+                        break;
+                    }
                     Some(Err(e)) => {
                         println!("websocket-fel: {e}");
                         break;
@@ -342,6 +350,7 @@ async fn handle_socket(socket: WebSocket, state: AppState) {
         }
     }
     if is_driver {
+        println!("Förarplatsen är ledig.");
         *state.driver_connected.lock().await = false;
         // Bugg hittad av Dator 1 (2026-09-19): utan den här raden stod det
         // senaste gasvärdet kvar delat i AppState, så en ny åskådare som

@@ -38,6 +38,12 @@ pub struct NetLink {
     updates_rx: Option<mpsc::Receiver<LinkUpdate>>,
     control_tx: Option<mpsc::Sender<ControlCommand>>,
     request_tx: Option<mpsc::Sender<ClientMessage>>,
+    /// Utloggningen (`logga_ut`): anslutningen skickar det som väntar och en stängningsram
+    /// innan den stängs. Släpps den utan att skickas (ny anslutning) stängs den gamla
+    /// anslutningen direkt.
+    stang_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    /// Det senast skickade styrkommandot (utloggningens sista kommando bygger på det).
+    sista_kommando: std::cell::Cell<Option<ControlCommand>>,
     pub vesc_scan_result: Option<Vec<VescSighting>>,
     pub vesc_profile_saved: bool,
     pub last_view_code: Option<String>,
@@ -100,6 +106,8 @@ impl NetLink {
             updates_rx: None,
             control_tx: None,
             request_tx: None,
+            stang_tx: None,
+            sista_kommando: std::cell::Cell::new(None),
             vesc_scan_result: None,
             vesc_profile_saved: false,
             last_view_code: None,
@@ -122,6 +130,9 @@ impl NetLink {
         let (updates_tx, updates_rx) = mpsc::channel::<LinkUpdate>(32);
         let (control_tx, control_rx) = mpsc::channel::<ControlCommand>(32);
         let (request_tx, request_rx) = mpsc::channel::<ClientMessage>(16);
+        let (stang_tx, stang_rx) = tokio::sync::oneshot::channel::<()>();
+        self.stang_tx = Some(stang_tx);
+        self.sista_kommando.set(None);
         self.updates_rx = Some(updates_rx);
         self.control_tx = Some(control_tx);
         self.request_tx = Some(request_tx);
@@ -129,11 +140,33 @@ impl NetLink {
         let url = format!("ws://{target}:{port}/ws");
 
         rt.spawn(async move {
-            if let Err(e) = run_connection(&url, as_viewer, view_code, &updates_tx, control_rx, request_rx).await {
+            if let Err(e) = run_connection(&url, as_viewer, view_code, &updates_tx, control_rx, request_rx, stang_rx).await {
                 tracing::warn!("anslutning avslutad: {e}");
                 let _ = updates_tx.send(LinkUpdate::State(ConnectionState::Disconnected, Some(e))).await;
             }
         });
+    }
+
+    /// Loggar ut avsiktligt (knappen Logga ut): ett sista styrkommando med AKTIVERA av och
+    /// spakarna i mitten (`loggaut::sista_kommando`) och sist en stängningsram skickas, så att
+    /// robotd ser att föraren gått direkt och förarplatsen släpps.
+    pub fn logga_ut(&mut self) {
+        if let (Some(tx), Some(c)) = (&self.control_tx, self.sista_kommando.get()) {
+            let _ = tx.try_send(crate::loggaut::sista_kommando(c, now_ms()));
+        }
+        if let Some(stang) = self.stang_tx.take() {
+            let _ = stang.send(());
+        }
+        self.updates_rx = None;
+        self.control_tx = None;
+        self.request_tx = None;
+        self.sista_kommando.set(None);
+        self.state = ConnectionState::Disconnected;
+        self.deny_reason = None;
+        self.last_status = None;
+        self.last_status_at = None;
+        self.last_ping_ms = None;
+        self.last_pong_at = None;
     }
 
     /// Kallas från egui:s `update()` varje bildruta — icke-blockerande.
@@ -196,7 +229,9 @@ impl NetLink {
 
     pub fn send_control(&self, cmd: ControlCommand) {
         if let Some(tx) = &self.control_tx {
-            let _ = tx.try_send(cmd);
+            if tx.try_send(cmd).is_ok() {
+                self.sista_kommando.set(Some(cmd));
+            }
         }
     }
 
@@ -287,6 +322,7 @@ async fn run_connection(
     updates_tx: &mpsc::Sender<LinkUpdate>,
     mut control_rx: mpsc::Receiver<ControlCommand>,
     mut request_rx: mpsc::Receiver<ClientMessage>,
+    mut stang_rx: tokio::sync::oneshot::Receiver<()>,
 ) -> Result<(), String> {
     // disable_nagle = true: annars håller TCP små styrkommandon tills förra paketet
     // kvitterats, och över 4G (300-500 ms) kom "släpp" upp till en sekund för sent.
@@ -323,6 +359,14 @@ async fn run_connection(
 
     loop {
         tokio::select! {
+            // Utloggad (Ok): det som väntar och en stängningsram. Avsändaren släppt (en ny
+            // anslutning har ersatt den här): stäng direkt, så att förarplatsen släpps.
+            stang = &mut stang_rx => {
+                if stang.is_ok() {
+                    avsluta_rent(&mut ws_tx, &mut control_rx, &mut request_rx).await;
+                }
+                return Ok(());
+            }
             _ = ping_interval.tick() => {
                 let sent_ms = now_ms();
                 send(&mut ws_tx, &ClientMessage::Ping { sent_ms }).await?;
@@ -402,6 +446,31 @@ fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// Utloggningens slut på anslutningen: de styrkommandon som väntar (sist AKTIVERA av och
+/// spakarna i mitten), det som väntar i frågekön och en stängningsram. robotd läser i ordning,
+/// så kommandot gäller innan anslutningen räknas som stängd. Högst 2 s: på en död länk tar
+/// robotens egen tystnadsgräns över (som när programmet stängs).
+async fn avsluta_rent(
+    ws_tx: &mut futures_util::stream::SplitSink<tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>, Message>,
+    control_rx: &mut mpsc::Receiver<ControlCommand>,
+    request_rx: &mut mpsc::Receiver<ClientMessage>,
+) {
+    let jobb = async {
+        while let Ok(c) = control_rx.try_recv() {
+            send(ws_tx, &ClientMessage::Control(c)).await?;
+        }
+        while let Ok(req) = request_rx.try_recv() {
+            send(ws_tx, &req).await?;
+        }
+        ws_tx.send(Message::Close(None)).await.map_err(|e| e.to_string())
+    };
+    match tokio::time::timeout(Duration::from_secs(2), jobb).await {
+        Ok(Ok(())) => tracing::info!("Utloggad: sista kommandot och stängningen skickade."),
+        Ok(Err(e)) => tracing::warn!("Utloggningen kunde inte skickas klart: {e}"),
+        Err(_) => tracing::warn!("Utloggningen kunde inte skickas klart på 2 s."),
+    }
+}
+
 async fn send<T: serde::Serialize>(
     tx: &mut futures_util::stream::SplitSink<
         tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
@@ -423,5 +492,93 @@ async fn recv<T: serde::de::DeserializeOwned>(
         Some(Ok(_)) => Err("oväntad meddelandetyp".to_string()),
         Some(Err(e)) => Err(e.to_string()),
         None => Err("anslutningen stängdes".to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Logga ut (2026-12-10): roboten får det sista styrkommandot (AKTIVERA av) och sist en
+    /// stängningsram, och anslutningen slutar direkt.
+    #[tokio::test]
+    async fn logga_ut_skickar_sista_kommandot_och_stangning() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let robot = tokio::spawn(async move {
+            let (tcp, _) = l.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let _connect = ws.next().await.unwrap().unwrap();
+            ws.send(Message::Text(serde_json::to_string(&RobotMessage::ConnectedAsDriver).unwrap())).await.unwrap();
+            let mut fatt = Vec::new();
+            while let Some(Ok(m)) = ws.next().await {
+                match m {
+                    Message::Close(_) => {
+                        fatt.push("stängning".to_string());
+                        break;
+                    }
+                    Message::Text(t) => {
+                        if let Ok(ClientMessage::Control(c)) = serde_json::from_str::<ClientMessage>(&t) {
+                            fatt.push(format!("kommando aktiverad={} gas={}", c.activated, c.throttle));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            fatt
+        });
+        let (tx, rx) = mpsc::channel::<LinkUpdate>(32);
+        let (ctx, crx) = mpsc::channel::<ControlCommand>(32);
+        let (_rtx, rrx) = mpsc::channel::<ClientMessage>(4);
+        let (stx, srx) = tokio::sync::oneshot::channel::<()>();
+        let url = format!("ws://127.0.0.1:{port}/ws");
+        let klient = tokio::spawn(async move { run_connection(&url, false, None, &tx, crx, rrx, srx).await });
+        let kor = ControlCommand {
+            throttle: 0.7,
+            steering: 0.0,
+            accessory_a: 0.0,
+            accessory_b: 0.0,
+            lights: false,
+            activated: true,
+            timestamp_ms: 1,
+            max_output: None,
+            pivot: false,
+            gras: false,
+        };
+        ctx.send(kor).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        // Som NetLink::logga_ut: sista kommandot, stäng, och kanalerna släpps.
+        ctx.try_send(crate::loggaut::sista_kommando(kor, 2)).unwrap();
+        stx.send(()).unwrap();
+        drop((ctx, rx));
+        let svar = tokio::time::timeout(Duration::from_secs(3), klient).await.expect("ska sluta direkt").unwrap();
+        assert!(svar.is_ok(), "{svar:?}");
+        let fatt = tokio::time::timeout(Duration::from_secs(3), robot).await.expect("roboten ska få stängningen").unwrap();
+        assert_eq!(fatt, ["kommando aktiverad=true gas=0.7", "kommando aktiverad=false gas=0", "stängning"], "{fatt:?}");
+    }
+
+    /// En ny anslutning (avsändaren släppt utan utloggning) stänger den gamla direkt, så att
+    /// förarplatsen inte ligger kvar.
+    #[tokio::test]
+    async fn slappt_stangning_kopplar_ner() {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = l.local_addr().unwrap().port();
+        let robot = tokio::spawn(async move {
+            let (tcp, _) = l.accept().await.unwrap();
+            let mut ws = tokio_tungstenite::accept_async(tcp).await.unwrap();
+            let _connect = ws.next().await.unwrap().unwrap();
+            ws.send(Message::Text(serde_json::to_string(&RobotMessage::ConnectedAsDriver).unwrap())).await.unwrap();
+            while let Some(Ok(_)) = ws.next().await {}
+        });
+        let (tx, _rx) = mpsc::channel::<LinkUpdate>(32);
+        let (_ctx, crx) = mpsc::channel::<ControlCommand>(32);
+        let (_rtx, rrx) = mpsc::channel::<ClientMessage>(4);
+        let (stx, srx) = tokio::sync::oneshot::channel::<()>();
+        let url = format!("ws://127.0.0.1:{port}/ws");
+        let klient = tokio::spawn(async move { run_connection(&url, false, None, &tx, crx, rrx, srx).await });
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        drop(stx);
+        tokio::time::timeout(Duration::from_secs(3), klient).await.expect("ska sluta direkt").unwrap().unwrap();
+        tokio::time::timeout(Duration::from_secs(3), robot).await.expect("roboten ska se att den stängts").unwrap();
     }
 }
