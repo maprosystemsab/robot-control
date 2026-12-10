@@ -25,6 +25,7 @@ mod lidarvy;
 mod robotnamn;
 mod robotprogram;
 mod karta;
+mod loggaut;
 mod uppdatering;
 mod version;
 
@@ -156,6 +157,10 @@ struct App {
     /// För tester (`ROBOTSTYRNING_SKARMBILD`): när appen startade och om skärmbilden begärts.
     started: Instant,
     screenshot_requested: bool,
+    /// Logga ut: frågan "Roboten kör – vill du logga ut?" visas (loggaut.rs).
+    logga_ut_fraga: bool,
+    /// Anslutningsskärmen efter en utloggning: "Utloggad från …" (grått, inget fel).
+    utloggad: Option<String>,
 }
 
 impl App {
@@ -197,6 +202,8 @@ impl App {
             uppdatering: uppdatering::Uppdatering::starta(&load_known_robots().iter().map(|r| (if r.contains(':') { r.clone() } else { format!("{r}:9000") }, None)).collect::<Vec<_>>()),
             started: Instant::now(),
             screenshot_requested: false,
+            logga_ut_fraga: false,
+            utloggad: None,
         }
     }
 
@@ -300,6 +307,8 @@ impl eframe::App for App {
             }
         }
 
+        self.logga_ut_ruta(ctx);
+
         // Uppdateringen hör till anslutningsskärmen: med en robot ansluten avbryts en pågående
         // hämtning, och programmet startas aldrig om.
         if !matches!(self.screen, Screen::Connect) {
@@ -322,6 +331,67 @@ impl eframe::App for App {
 }
 
 impl App {
+    /// Kopplar ner från roboten och visar anslutningsskärmen (robotvalet). Som att stänga
+    /// programmet, men avsiktligt och rent: AKTIVERA av och spakarna i mitten skickas sist,
+    /// och robotd ser direkt att föraren gått (se `NetLink::logga_ut` och loggaut.rs).
+    fn logga_ut(&mut self) {
+        let mal = self.mal.clone().unwrap_or_default();
+        let fran = self.robotnamn.namn_for(&mal).unwrap_or(mal);
+        tracing::info!("Loggar ut från {fran}.");
+        self.activated = false;
+        self.net.logga_ut();
+        self.video.stop();
+        self.video_texture = None;
+        self.ateranslutning.avbryt();
+        self.screen = Screen::Connect;
+        self.pending_target = None;
+        self.connect_error = None;
+        self.logs_open = false;
+        self.logga_ut_fraga = false;
+        self.utloggad = (!fran.is_empty()).then(|| format!("Utloggad från {fran}. Välj robot för att ansluta igen."));
+    }
+
+    /// Frågan när roboten kör.
+    fn logga_ut_ruta(&mut self, ctx: &egui::Context) {
+        if matches!(self.screen, Screen::Connect) {
+            self.logga_ut_fraga = false;
+        }
+        if !self.logga_ut_fraga {
+            return;
+        }
+        let mut ut = false;
+        let mut avbryt = false;
+        let aktiverad = self.activated;
+        egui::Window::new("Logga ut")
+            .collapsible(false)
+            .resizable(false)
+            .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.set_max_width(460.0);
+                ui.label(egui::RichText::new("Roboten kör – vill du logga ut?").strong().size(18.0));
+                ui.add_space(6.0);
+                ui.label(if aktiverad {
+                    "AKTIVERA slås av och spakarna släpps innan anslutningen stängs: roboten bromsar in och står."
+                } else {
+                    "Roboten rullar fortfarande. Spakarna släpps innan anslutningen stängs."
+                });
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    if ui.add(egui::Button::new("Logga ut").min_size(egui::vec2(150.0, 28.0))).clicked() {
+                        ut = true;
+                    }
+                    if ui.add(egui::Button::new("Avbryt").min_size(egui::vec2(150.0, 28.0))).clicked() {
+                        avbryt = true;
+                    }
+                });
+            });
+        if ut {
+            self.logga_ut();
+        } else if avbryt {
+            self.logga_ut_fraga = false;
+        }
+    }
+
     fn draw_connect_screen(&mut self, ctx: &egui::Context) {
         // Längst ned: versionen och uppdateringsknappen.
         if self.uppdatering.visas() {
@@ -361,6 +431,9 @@ impl App {
                     if let Some(err) = &self.connect_error {
                         ui.add_space(12.0);
                         ui.colored_label(egui::Color32::from_rgb(220, 90, 90), err);
+                    } else if let Some(text) = &self.utloggad {
+                        ui.add_space(12.0);
+                        ui.colored_label(egui::Color32::GRAY, text);
                     }
 
                     ui.add_space(20.0);
@@ -451,6 +524,8 @@ impl App {
         // Ett robotnamn från serverns lista ("FMV 2") blir robotens adress.
         let target = self.robotnamn.adress_for(&target).unwrap_or_else(|| target.trim().to_string());
         self.connect_error = None;
+        self.utloggad = None;
+        self.logga_ut_fraga = false;
         self.pending_target = Some(target.clone());
         self.mal = Some(target.clone());
         self.ateranslutning.avbryt();
@@ -788,6 +863,14 @@ impl App {
                             }
                             if ui.button("⚙").on_hover_text("Inställningar").clicked() {
                                 self.screen = Screen::Settings;
+                            }
+                            // Logga ut ytterst till höger, efter Inställningar (Jonte 2026-12-10).
+                            if loggaut::knapp(ui).clicked() {
+                                if loggaut::kor(self.activated, self.net.fresh_status().and_then(|s| s.speed_kmh)) {
+                                    self.logga_ut_fraga = true;
+                                } else {
+                                    self.logga_ut();
+                                }
                             }
                         });
                     });
