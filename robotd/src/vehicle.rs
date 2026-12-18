@@ -12,7 +12,10 @@
 //!   stigit mer än `CHARGE_SLOPE_V_PER_MIN` under den senaste minuten. Direkt efter
 //!   körning stiger spänningen lite av sig själv (batteriet "hämtar sig"), därför
 //!   väntar vi först. Medan roboten kör går det inte att avgöra (`None`).
-//! - **Effekt:** VESC:ernas motorström × duty × batterispänning ≈ effekten ur batteriet.
+//! - **Effekt:** VESC:ernas motorström × duty × batterispänning ≈ effekten ur batteriet,
+//!   med tecken: negativ när en VESC bromsar in i batteriet (elverkets Maxim+ laddar).
+//!   Laddad energi räknas upp i procenten, och procenten tas inte ur den uppdrivna
+//!   laddspänningen (förut med belopp: procenten sjönk medan elverket laddade).
 //! - **Förbrukning och räckvidd:** energi och sträcka summeras under körningen;
 //!   räckvidd = kvarvarande energi / förbrukning. Kräver batteriets kapacitet.
 
@@ -38,13 +41,15 @@ const MAX_DT: Duration = Duration::from_secs(5);
 /// Så länge ska roboten stå still innan vilospänningen ger ny procent.
 const REST_FOR_PERCENT: Duration = Duration::from_secs(60);
 
-/// Fulladdat: minst så här hög cellspänning (laddarens underhållsladdning 13,6 V per
-/// 12 V-batteri = 3,40 V; elverkets "full" 54,2 V = 3,39 V räknas inte) ...
-const FULL_CELL_V: f32 = 3.39;
+/// Fulladdat: minst så här hög cellspänning. Laddarens underhållsladdning är 13,6 V per
+/// 12 V-batteri = 3,40 V. Elverket trappar ned de sista 0,6 V före `full` 54,2 V och
+/// stannar där: 54,1 V (3,38 V) nås först när strömmen fallit till ca 6 A. Elverkets 30 A
+/// gav bara 53,6-53,7 V (3,35 V) vid 20-30 % ...
+const FULL_CELL_V: f32 = 3.38;
 /// ... eller minst så här många procent ur spänningen för ett linjärt batteri ...
 const FULL_PERCENT_LINEAR: f32 = 99.0;
 /// ... i så här lång tid medan roboten står still.
-const FULL_HOLD: Duration = Duration::from_secs(120);
+const FULL_HOLD: Duration = Duration::from_secs(60);
 /// Fulladdningen släpps när den nedräknade procenten kommit hit (därunder gäller
 /// vilospänningen igen), eller när vilospänningen säger så här mycket mindre.
 const FULL_RELEASE_PERCENT: f32 = 90.0;
@@ -120,12 +125,13 @@ pub fn battery_percent(v_in: f32, empty_v: f32, full_v: f32) -> f32 {
     ((v_in - empty_v) / (full_v - empty_v) * 100.0).clamp(0.0, 100.0)
 }
 
-/// Effekten ur batteriet (W) från VESC:ernas status: |motorström × duty| × spänning.
+/// Effekten ur batteriet (W) från VESC:ernas status: motorström × duty × spänning, med
+/// tecken (negativ = VESC:en bromsar/laddar in i batteriet, t.ex. elverkets Maxim+).
 pub fn power_from_vescs(vescs: &[VescStatusEntry], v_in: f32) -> f32 {
     vescs
         .iter()
         .filter(|e| e.is_fresh())
-        .map(|e| (e.current_a * e.duty).abs() * v_in)
+        .map(|e| e.current_a * e.duty * v_in)
         .sum()
 }
 
@@ -178,13 +184,15 @@ impl VehicleTracker {
             let dt = now.saturating_duration_since(prev);
             if dt <= MAX_DT {
                 let s = dt.as_secs_f64();
-                self.energy_wh += power_w.max(0.0) as f64 * s / 3600.0;
+                self.energy_wh += power_w as f64 * s / 3600.0;
                 self.distance_m += speed_ms.abs() as f64 * s;
             }
         }
         self.last = Some(now);
 
         let still = speed_ms.abs() < STILL_SPEED_MS && power_w < STILL_POWER_W;
+        // Vila = stilla och ingen ström alls (laddar elverket räknas energin in i stället).
+        let idle = still && power_w > -STILL_POWER_W;
         if still {
             self.still_since.get_or_insert(now);
         } else {
@@ -209,12 +217,12 @@ impl VehicleTracker {
         }
         if let (true, Some((p, e0)), Some(cap)) = (self.full_charged, self.rest_percent, cap) {
             let counted = p - ((self.energy_wh - e0) / cap as f64 * 100.0) as f32;
-            let rested = still && self.still_since.is_some_and(|s| now.saturating_duration_since(s) >= REST_FOR_PERCENT);
+            let rested = idle && self.still_since.is_some_and(|s| now.saturating_duration_since(s) >= REST_FOR_PERCENT);
             if counted <= FULL_RELEASE_PERCENT || (rested && volt_percent < counted - FULL_DISAGREE_PERCENT) {
                 self.full_charged = false;
             }
         }
-        if still && !self.full_charged {
+        if idle && !self.full_charged {
             let rested = self.still_since.is_some_and(|s| now.saturating_duration_since(s) >= REST_FOR_PERCENT);
             if rested || self.rest_percent.is_none() {
                 self.rest_percent = Some((volt_percent, self.energy_wh));
@@ -345,6 +353,30 @@ mod tests {
     }
 
     #[test]
+    fn elverket_laddar_procenten_upp() {
+        // Vila 51,2 V (20 %), sedan elverket 1 638,4 W in i batteriet (negativ effekt) i
+        // 30 min vid 53,7 V: +20 % av 4096 Wh, inte 99 % ur laddspänningen och inte nedåt.
+        let t0 = Instant::now();
+        let mut tr = VehicleTracker::new(BatteryModel::LiFePO4 { cells: 16 }, Some(4096.0));
+        let f = tr.update(t0, 51.2, 0.0, 0.0);
+        assert!((f.percent - 20.0).abs() < 0.1);
+        let mut f = f;
+        for s in 1..=1800 {
+            f = tr.update(t0 + Duration::from_secs(s), 53.7, 0.0, -1638.4);
+        }
+        assert!((f.percent - 40.0).abs() < 0.3, "{}", f.percent);
+        // Elverket trappar ned och når 54,15 V: fulladdat efter en minut, 100 % kvar i vila.
+        for s in 1801..=1900 {
+            f = tr.update(t0 + Duration::from_secs(s), 54.15, 0.0, -300.0);
+        }
+        assert_eq!(f.percent, 100.0);
+        for s in 1901..=2600 {
+            f = tr.update(t0 + Duration::from_secs(s), 53.4, 0.0, 0.0);
+        }
+        assert_eq!(f.percent, 100.0);
+    }
+
+    #[test]
     fn vilande_fullt_batteri_ar_nara_hundra() {
         let m = BatteryModel::LiFePO4 { cells: 16 };
         assert!((m.percent(53.5) - 96.7).abs() < 0.2, "{}", m.percent(53.5));
@@ -363,7 +395,7 @@ mod tests {
     fn effekt_fran_vesc() {
         let e = |cur, duty, age| VescStatusEntry { can_id: 1, age_ms: age, rpm: 0, current_a: cur, duty };
         let p = power_from_vescs(&[e(10.0, 0.5, 100), e(-4.0, 0.25, 100), e(99.0, 1.0, 9_000)], 48.0);
-        assert!((p - (5.0 + 1.0) * 48.0).abs() < 0.01); // gammal VESC räknas inte
+        assert!((p - (5.0 - 1.0) * 48.0).abs() < 0.01); // bromsande drar av, gammal räknas inte
     }
 
     #[test]
