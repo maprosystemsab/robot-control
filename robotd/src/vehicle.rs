@@ -12,10 +12,10 @@
 //!   stigit mer än `CHARGE_SLOPE_V_PER_MIN` under den senaste minuten. Direkt efter
 //!   körning stiger spänningen lite av sig själv (batteriet "hämtar sig"), därför
 //!   väntar vi först. Medan roboten kör går det inte att avgöra (`None`).
-//! - **Effekt:** VESC:ernas motorström × duty × batterispänning ≈ effekten ur batteriet,
-//!   med tecken: negativ när en VESC bromsar in i batteriet (elverkets Maxim+ laddar).
-//!   Laddad energi räknas upp i procenten, och procenten tas inte ur den uppdrivna
-//!   laddspänningen (förut med belopp: procenten sjönk medan elverket laddade).
+//! - **Effekt:** |VESC:ernas motorström × duty| × batterispänning ≈ effekten ur batteriet.
+//! - **Elverket igång** (`update_med_elverk`): procenten tas direkt ur spänningskurvan och
+//!   ingen energi räknas (Maxim+ syns annars som förbrukning). Når laddningen toppen blir
+//!   det 100 %; när Hondan stängs av tar vilan/nedräkningen över igen (Jonte 2026-12-18).
 //! - **Förbrukning och räckvidd:** energi och sträcka summeras under körningen;
 //!   räckvidd = kvarvarande energi / förbrukning. Kräver batteriets kapacitet.
 
@@ -125,13 +125,13 @@ pub fn battery_percent(v_in: f32, empty_v: f32, full_v: f32) -> f32 {
     ((v_in - empty_v) / (full_v - empty_v) * 100.0).clamp(0.0, 100.0)
 }
 
-/// Effekten ur batteriet (W) från VESC:ernas status: motorström × duty × spänning, med
-/// tecken (negativ = VESC:en bromsar/laddar in i batteriet, t.ex. elverkets Maxim+).
+/// Effekten ur batteriet (W) från VESC:ernas status: |motorström × duty| × spänning.
+/// (Med tecken prövades 2026-12-18, men Maxim+ gav plus när den laddade.)
 pub fn power_from_vescs(vescs: &[VescStatusEntry], v_in: f32) -> f32 {
     vescs
         .iter()
         .filter(|e| e.is_fresh())
-        .map(|e| e.current_a * e.duty * v_in)
+        .map(|e| (e.current_a * e.duty).abs() * v_in)
         .sum()
 }
 
@@ -157,6 +157,8 @@ pub struct VehicleTracker {
     top_since: Option<Instant>,
     /// Laddat fullt: 100 % räknas ner, vilospänningen väntar.
     full_charged: bool,
+    /// Elverket var igång vid förra mätningen.
+    elverk_forut: bool,
     last: Option<Instant>,
     energy_wh: f64,
     distance_m: f64,
@@ -172,6 +174,7 @@ impl VehicleTracker {
             still_since: None,
             top_since: None,
             full_charged: false,
+            elverk_forut: false,
             last: None,
             energy_wh: 0.0,
             distance_m: 0.0,
@@ -180,19 +183,25 @@ impl VehicleTracker {
 
     /// Ny mätning. `speed_ms` är farten (tecken spelar ingen roll), `power_w` effekten.
     pub fn update(&mut self, now: Instant, v_in: f32, speed_ms: f32, power_w: f32) -> VehicleFigures {
+        self.update_med_elverk(now, v_in, speed_ms, power_w, false)
+    }
+
+    /// Som `update`, och `elverk_igang` = elverket går eller startar.
+    pub fn update_med_elverk(&mut self, now: Instant, v_in: f32, speed_ms: f32, power_w: f32, elverk_igang: bool) -> VehicleFigures {
         if let Some(prev) = self.last {
             let dt = now.saturating_duration_since(prev);
             if dt <= MAX_DT {
                 let s = dt.as_secs_f64();
-                self.energy_wh += power_w as f64 * s / 3600.0;
+                if !elverk_igang {
+                    self.energy_wh += power_w.max(0.0) as f64 * s / 3600.0;
+                }
                 self.distance_m += speed_ms.abs() as f64 * s;
             }
         }
         self.last = Some(now);
 
         let still = speed_ms.abs() < STILL_SPEED_MS && power_w < STILL_POWER_W;
-        // Vila = stilla och ingen ström alls (laddar elverket räknas energin in i stället).
-        let idle = still && power_w > -STILL_POWER_W;
+        let idle = still && !elverk_igang;
         if still {
             self.still_since.get_or_insert(now);
         } else {
@@ -206,7 +215,9 @@ impl VehicleTracker {
 
         let volt_percent = self.model.percent(v_in);
         let cap = self.capacity_wh.filter(|c| *c > 0.0);
-        if cap.is_some() && still && self.model.at_top(v_in) {
+        // Med elverket igång syns Maxim+ som effekt: stilla = bara farten.
+        let stilla_for_topp = if elverk_igang { speed_ms.abs() < STILL_SPEED_MS } else { still };
+        if cap.is_some() && stilla_for_topp && self.model.at_top(v_in) {
             let since = *self.top_since.get_or_insert(now);
             if now.saturating_duration_since(since) >= FULL_HOLD {
                 self.full_charged = true;
@@ -214,6 +225,15 @@ impl VehicleTracker {
             }
         } else {
             self.top_since = None;
+        }
+        if self.elverk_forut && !elverk_igang && !self.full_charged {
+            // Hondan stängdes av utan att nå toppen: vilan bestämmer procenten igen.
+            self.rest_percent = None;
+        }
+        self.elverk_forut = elverk_igang;
+        if elverk_igang {
+            let percent = if self.full_charged { 100.0 } else { volt_percent };
+            return VehicleFigures { percent, charging: Some(true), power_w, wh_per_km: None, range_km: None };
         }
         if let (true, Some((p, e0)), Some(cap)) = (self.full_charged, self.rest_percent, cap) {
             let counted = p - ((self.energy_wh - e0) / cap as f64 * 100.0) as f32;
@@ -353,27 +373,35 @@ mod tests {
     }
 
     #[test]
-    fn elverket_laddar_procenten_upp() {
-        // Vila 51,2 V (20 %), sedan elverket 1 638,4 W in i batteriet (negativ effekt) i
-        // 30 min vid 53,7 V: +20 % av 4096 Wh, inte 99 % ur laddspänningen och inte nedåt.
+    fn elverket_ger_kurvan_sedan_vila_eller_hundra() {
+        // Maxim+ syns som 1 600 W (belopp) medan elverket laddar: inte förbrukning.
         let t0 = Instant::now();
         let mut tr = VehicleTracker::new(BatteryModel::LiFePO4 { cells: 16 }, Some(4096.0));
         let f = tr.update(t0, 51.2, 0.0, 0.0);
         assert!((f.percent - 20.0).abs() < 0.1);
+        // Elverket laddar på 53,7 V i 30 min: procenten ur kurvan (99 %), "laddar".
         let mut f = f;
         for s in 1..=1800 {
-            f = tr.update(t0 + Duration::from_secs(s), 53.7, 0.0, -1638.4);
+            f = tr.update_med_elverk(t0 + Duration::from_secs(s), 53.7, 0.0, 1600.0, true);
         }
-        assert!((f.percent - 40.0).abs() < 0.3, "{}", f.percent);
-        // Elverket trappar ned och når 54,15 V: fulladdat efter en minut, 100 % kvar i vila.
+        assert!((f.percent - 99.1).abs() < 0.3, "{}", f.percent);
+        assert_eq!(f.charging, Some(true));
+        // Hondan stängs av utan att nå toppen: vilan tar över, efter en minut 53,2 V = 90 %.
         for s in 1801..=1900 {
-            f = tr.update(t0 + Duration::from_secs(s), 54.15, 0.0, -300.0);
+            f = tr.update_med_elverk(t0 + Duration::from_secs(s), 52.0 + 1.2, 0.0, 0.0, false);
+        }
+        assert!((f.percent - 90.0).abs() < 0.3, "{}", f.percent);
+        // Ny laddning som når toppen 54,15 V i en minut: 100 %, kvar efter avstängningen.
+        for s in 1901..=2000 {
+            f = tr.update_med_elverk(t0 + Duration::from_secs(s), 54.15, 0.0, 300.0, true);
         }
         assert_eq!(f.percent, 100.0);
-        for s in 1901..=2600 {
-            f = tr.update(t0 + Duration::from_secs(s), 53.4, 0.0, 0.0);
+        for s in 2001..=2700 {
+            f = tr.update_med_elverk(t0 + Duration::from_secs(s), 53.4, 0.0, 0.0, false);
         }
         assert_eq!(f.percent, 100.0);
+        // Energin under laddningen räknades inte som förbrukning.
+        assert!(f.wh_per_km.is_none());
     }
 
     #[test]
@@ -395,7 +423,7 @@ mod tests {
     fn effekt_fran_vesc() {
         let e = |cur, duty, age| VescStatusEntry { can_id: 1, age_ms: age, rpm: 0, current_a: cur, duty };
         let p = power_from_vescs(&[e(10.0, 0.5, 100), e(-4.0, 0.25, 100), e(99.0, 1.0, 9_000)], 48.0);
-        assert!((p - (5.0 - 1.0) * 48.0).abs() < 0.01); // bromsande drar av, gammal räknas inte
+        assert!((p - (5.0 + 1.0) * 48.0).abs() < 0.01); // gammal VESC räknas inte
     }
 
     #[test]
