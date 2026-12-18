@@ -4,6 +4,10 @@
 //! - **Procent:** ur vilospänningen (LiFePO4-kurva eller linjärt, `VehicleConfig`).
 //!   Spänningen sjunker under last, så procenten bestäms när roboten står still och
 //!   räknas sedan ner med förbrukad energi under körningen (kräver kapaciteten).
+//! - **Fulladdat:** har laddaren hållit toppspänningen (`FULL_CELL_V` per cell) i
+//!   `FULL_HOLD` medan roboten står still visas 100 %, som sedan räknas ner med
+//!   förbrukad energi. Annars hoppade procenten ner till vilospänningens (FMV 1:
+//!   99 % med laddaren i, 88 % direkt när den drogs ur, 2026-12-18).
 //! - **Laddning:** roboten har stått still i minst `REST_BEFORE` och spänningen har
 //!   stigit mer än `CHARGE_SLOPE_V_PER_MIN` under den senaste minuten. Direkt efter
 //!   körning stiger spänningen lite av sig själv (batteriet "hämtar sig"), därför
@@ -34,9 +38,23 @@ const MAX_DT: Duration = Duration::from_secs(5);
 /// Så länge ska roboten stå still innan vilospänningen ger ny procent.
 const REST_FOR_PERCENT: Duration = Duration::from_secs(60);
 
+/// Fulladdat: minst så här hög cellspänning (laddarens underhållsladdning 13,6 V per
+/// 12 V-batteri = 3,40 V; elverkets "full" 54,2 V = 3,39 V räknas inte) ...
+const FULL_CELL_V: f32 = 3.39;
+/// ... eller minst så här många procent ur spänningen för ett linjärt batteri ...
+const FULL_PERCENT_LINEAR: f32 = 99.0;
+/// ... i så här lång tid medan roboten står still.
+const FULL_HOLD: Duration = Duration::from_secs(120);
+/// Fulladdningen släpps när den nedräknade procenten kommit hit (därunder gäller
+/// vilospänningen igen), eller när vilospänningen säger så här mycket mindre.
+const FULL_RELEASE_PERCENT: f32 = 90.0;
+const FULL_DISAGREE_PERCENT: f32 = 30.0;
+
 /// LiFePO4-cellens vilospänning (V) mot laddning (%). Kurvan är mycket flat mellan
-/// 20 och 90 %, så procenten där är ungefärlig.
-const LIFEPO4_CELL: [(f32, f32); 11] = [
+/// 20 och 90 %, så procenten där är ungefärlig. Toppen rättad 2026-12-18 efter den
+/// vanliga vilotabellen: ett fulladdat batteri som vilat ligger på ca 3,33-3,35 V
+/// (förut 3,35 V = 90 %).
+const LIFEPO4_CELL: [(f32, f32); 12] = [
     (2.50, 0.0),
     (3.00, 10.0),
     (3.20, 20.0),
@@ -44,9 +62,10 @@ const LIFEPO4_CELL: [(f32, f32); 11] = [
     (3.25, 40.0),
     (3.26, 50.0),
     (3.27, 60.0),
-    (3.30, 70.0),
-    (3.32, 80.0),
-    (3.35, 90.0),
+    (3.285, 70.0),
+    (3.30, 80.0),
+    (3.325, 90.0),
+    (3.35, 99.0),
     (3.40, 100.0),
 ];
 
@@ -82,6 +101,14 @@ impl BatteryModel {
                 }
                 100.0
             }
+        }
+    }
+
+    /// Laddarens toppspänning (se `FULL_CELL_V`).
+    fn at_top(&self, v_in: f32) -> bool {
+        match *self {
+            BatteryModel::Linear { .. } => self.percent(v_in) >= FULL_PERCENT_LINEAR,
+            BatteryModel::LiFePO4 { cells } => v_in / cells as f32 >= FULL_CELL_V,
         }
     }
 }
@@ -120,6 +147,10 @@ pub struct VehicleTracker {
     /// (tid, spänning) för laddningsbedömningen.
     volts: VecDeque<(Instant, f32)>,
     still_since: Option<Instant>,
+    /// Stilla med laddarens toppspänning sedan.
+    top_since: Option<Instant>,
+    /// Laddat fullt: 100 % räknas ner, vilospänningen väntar.
+    full_charged: bool,
     last: Option<Instant>,
     energy_wh: f64,
     distance_m: f64,
@@ -133,6 +164,8 @@ impl VehicleTracker {
             rest_percent: None,
             volts: VecDeque::new(),
             still_since: None,
+            top_since: None,
+            full_charged: false,
             last: None,
             energy_wh: 0.0,
             distance_m: 0.0,
@@ -164,7 +197,24 @@ impl VehicleTracker {
         }
 
         let volt_percent = self.model.percent(v_in);
-        if still {
+        let cap = self.capacity_wh.filter(|c| *c > 0.0);
+        if cap.is_some() && still && self.model.at_top(v_in) {
+            let since = *self.top_since.get_or_insert(now);
+            if now.saturating_duration_since(since) >= FULL_HOLD {
+                self.full_charged = true;
+                self.rest_percent = Some((100.0, self.energy_wh));
+            }
+        } else {
+            self.top_since = None;
+        }
+        if let (true, Some((p, e0)), Some(cap)) = (self.full_charged, self.rest_percent, cap) {
+            let counted = p - ((self.energy_wh - e0) / cap as f64 * 100.0) as f32;
+            let rested = still && self.still_since.is_some_and(|s| now.saturating_duration_since(s) >= REST_FOR_PERCENT);
+            if counted <= FULL_RELEASE_PERCENT || (rested && volt_percent < counted - FULL_DISAGREE_PERCENT) {
+                self.full_charged = false;
+            }
+        }
+        if still && !self.full_charged {
             let rested = self.still_since.is_some_and(|s| now.saturating_duration_since(s) >= REST_FOR_PERCENT);
             if rested || self.rest_percent.is_none() {
                 self.rest_percent = Some((volt_percent, self.energy_wh));
@@ -250,6 +300,55 @@ mod tests {
             f = tr.update(t0 + Duration::from_secs(s), 16.0 * 3.15, 1.0, 409.6);
         }
         assert!((f.percent - 40.0).abs() < 0.2, "{}", f.percent);
+    }
+
+    #[test]
+    fn hundra_procent_efter_fulladdning() {
+        let t0 = Instant::now();
+        let mut tr = VehicleTracker::new(BatteryModel::LiFePO4 { cells: 16 }, Some(4096.0));
+        let mut s = 0u64;
+        let mut steg = |tr: &mut VehicleTracker, v: f32, sek: u64, fart: f32, w: f32| {
+            let mut f = None;
+            for _ in 0..sek {
+                s += 1;
+                f = Some(tr.update(t0 + Duration::from_secs(s), v, fart, w));
+            }
+            f.unwrap()
+        };
+        // Laddaren i: 54,4 V (3,40 V/cell) i 3 min.
+        let f = steg(&mut tr, 54.4, 180, 0.0, 0.0);
+        assert_eq!(f.percent, 100.0);
+        // Laddaren ur: vilospänning 53,3 V (ca 92 % i tabellen) i 10 min. Ska stå 100 %.
+        let f = steg(&mut tr, 53.3, 600, 0.0, 0.0);
+        assert_eq!(f.percent, 100.0, "hoppade ner efter urdragningen");
+        // Kör 409,6 W i 30 min = 5 % av 4096 Wh, och stå still igen: 95 %.
+        steg(&mut tr, 52.0, 1800, 1.0, 409.6);
+        let f = steg(&mut tr, 53.2, 120, 0.0, 0.0);
+        assert!((f.percent - 95.0).abs() < 0.2, "{}", f.percent);
+        // Kör ytterligare 6 % (under 90): vilospänningen tar över igen.
+        steg(&mut tr, 52.0, 2160, 1.0, 409.6);
+        let f = steg(&mut tr, 16.0 * 3.26, 120, 0.0, 0.0);
+        assert!((f.percent - 50.0).abs() < 0.2, "{}", f.percent);
+    }
+
+    #[test]
+    fn elverkets_spanning_ar_inte_fulladdat() {
+        // Elverket med 30 A gav 53,6-53,7 V vid 20-30 %: får inte räknas som fulladdat.
+        let t0 = Instant::now();
+        let mut tr = VehicleTracker::new(BatteryModel::LiFePO4 { cells: 16 }, Some(4096.0));
+        for s in 0..600 {
+            tr.update(t0 + Duration::from_secs(s), 53.7, 0.0, 0.0);
+        }
+        // Sedan vila på 52,0 V (40 %): vilospänningen ska gälla, inte 100 %.
+        let f = (0..100).map(|i| tr.update(t0 + Duration::from_secs(600 + i), 16.0 * 3.25, 0.0, 0.0)).last().unwrap();
+        assert!((f.percent - 40.0).abs() < 0.2, "{}", f.percent);
+    }
+
+    #[test]
+    fn vilande_fullt_batteri_ar_nara_hundra() {
+        let m = BatteryModel::LiFePO4 { cells: 16 };
+        assert!((m.percent(53.5) - 96.7).abs() < 0.2, "{}", m.percent(53.5));
+        assert!((m.percent(53.3) - 92.2).abs() < 0.2, "{}", m.percent(53.3));
     }
 
     #[test]
