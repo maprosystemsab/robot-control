@@ -63,7 +63,7 @@ NAMN="${VERSION/+/-}"
 echo "##### SentinAnt Lite $VERSION (gren $(git rev-parse --abbrev-ref HEAD), commit $(git rev-parse --short HEAD)) #####"
 
 echo "--- Linux ---"
-cargo build --release -p robotstyrning 2>&1 | tail -1
+bash scripts/bygg_linux.sh robotstyrning   # glibc 2.35, se skriptet
 PROGRAM="target/release/robotstyrning"
 # Ett provbygge (godkänner provnyckeln, som vem som helst kan signera med) publiceras aldrig.
 if grep -a -q "ROBOTUPPDATERING-PROVBYGGE-MED-PROVNYCKEL" "$PROGRAM"; then
@@ -75,7 +75,7 @@ if [ "$("$PROGRAM" --version)" != "$VERSION" ]; then
   # byggmapp använts från en annan kopia av repot kan den vara inaktuell: räkna om en gång.
   echo "Programmet uppger '$("$PROGRAM" --version)', väntat $VERSION: bygger om med omräknad version."
   touch client/build.rs
-  cargo build --release -p robotstyrning 2>&1 | tail -1
+  bash scripts/bygg_linux.sh robotstyrning   # glibc 2.35, se skriptet
 fi
 [ "$("$PROGRAM" --version)" = "$VERSION" ] || { echo "FEL: Linux-programmet uppger '$("$PROGRAM" --version)', väntat $VERSION" >&2; exit 1; }
 bash scripts/bygg_paket.sh

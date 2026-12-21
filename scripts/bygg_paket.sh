@@ -27,7 +27,7 @@ trap 'rm -rf "$TMP"' EXIT
 
 # Prov-miljövariabeln för byggtiden får aldrig följa med in i ett paket.
 unset SENTINANT_LITE_BYGGE
-cargo build --release -p robotstyrning 2>&1 | tail -1
+bash scripts/bygg_linux.sh robotstyrning   # glibc 2.35, se skriptet
 PROGRAM="target/release/robotstyrning"
 # Ett provbygge (godkänner provnyckeln, som vem som helst kan signera med) paketeras aldrig.
 if grep -a -q "ROBOTUPPDATERING-PROVBYGGE-MED-PROVNYCKEL" "$PROGRAM"; then
